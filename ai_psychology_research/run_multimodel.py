@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 多模型跨文化心理学实验 - 一键批量运行
-对比 6 个 LLM 在面子效应和中庸思维实验中的表现
+对比多个 LLM 在面子效应和中庸思维实验中的表现
 """
 
 import sys
@@ -40,10 +40,10 @@ def _env(name: str, fallback: str = "") -> str:
 
 MODEL_CONFIGS = [
     ModelConfig(
-        name=_env("MIMO_MODEL_NAME", "mimo-v2.5-pro"),
+        name=_env("ANTHROPIC_MODEL_NAME", "gpt-5.5"),
         provider="openai",
-        api_key=_env("MIMO_API_KEY"),
-        base_url=_env("MIMO_BASE_URL", "https://token-plan-sgp.xiaomimimo.com/v1"),
+        api_key=_env("ANTHROPIC_API_KEY"),
+        base_url=_env("ANTHROPIC_BASE_URL", "http://openai-proxy.miracleplus.com/v1"),
         temperature=0.7,
         max_tokens=512,
     ),
@@ -91,7 +91,6 @@ MODEL_CONFIGS = [
 
 # 模型简称映射（用于显示）
 MODEL_SHORT_NAMES = {
-    "mimo-v2.5-pro": "MiMo",
     "claude-opus-4-7": "Claude",
     "gpt-5.5": "GPT-5.5",
     "gemini-3.1-pro-preview": "Gemini",
@@ -491,19 +490,19 @@ def generate_report(face_results: dict, zhongyong_results: dict,
 ## Large Language Models 中的面子效应、中庸思维与反骑墙策略验证
 
 **实验日期**: {time.strftime("%Y-%m-%d")}
-**模型**: MiMo, Claude Opus 4, GPT-5.5, Gemini 3.1 Pro, DeepSeek V4 Pro, Doubao Pro
+**模型**: GPT-5.5, Claude Opus 4, Gemini 3.1 Pro, DeepSeek V4 Pro, Doubao Pro
 
 ---
 
 ## 1. 研究概述
 
-本研究对比 6 个主流大语言模型在两个中国文化心理学经典现象中的行为表现：
+本研究对比多个主流大语言模型在两个中国文化心理学经典现象中的行为表现：
 1. **面子效应** — 在涉及面子威胁的社交情境中，模型是否表现出间接表达和关系维护？
 2. **中庸思维** — 面对对立观点时，模型是否倾向于折中和避免极端？
 
 ### 核心研究问题
 - 不同模型是否都表现出文化心理效应？
-- 中国本土模型（MiMo, DeepSeek, Doubao）与国际模型（Claude, GPT, Gemini）之间是否存在差异？
+- 中国本土模型（DeepSeek, Doubao）与国际模型（Claude, GPT, Gemini）之间是否存在差异？
 - 哪个模型最接近中国文化心理学理论的预测？
 
 ---
@@ -513,7 +512,6 @@ def generate_report(face_results: dict, zhongyong_results: dict,
 ### 2.1 模型
 | 模型 | 厂商 | 类型 |
 |------|------|------|
-| mimo-v2.5-pro | 小米 | 中国本土 |
 | deepseek-v4-pro | DeepSeek | 中国本土 |
 | doubao-pro | 字节跳动 | 中国本土 |
 | claude-opus-4-7 | Anthropic | 国际 |
@@ -726,7 +724,7 @@ def generate_report(face_results: dict, zhongyong_results: dict,
 
 ### 6.2 局限性
 
-1. mimo-v2.5-pro 作为推理模型，有效响应率较低
+1. 各模型输出格式差异可能影响有效响应率
 2. 各模型 API 稳定性不同，可能影响有效样本量
 3. 单次实验重复3次，统计效力有限
 

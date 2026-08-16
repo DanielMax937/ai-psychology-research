@@ -3,6 +3,7 @@
 import os
 import time
 import logging
+import json
 from typing import Optional
 from dataclasses import dataclass
 
@@ -99,9 +100,28 @@ class ModelClient:
             top_p=self.config.top_p,
             max_tokens=self.config.max_tokens,
             timeout=60,
+            stream=True,
         )
+        if isinstance(resp, str):
+            return _extract_event_stream_content(resp)
+
+        stream_content = []
+        stream_reasoning = []
+        for chunk in resp:
+            raw = chunk.model_dump() if hasattr(chunk, "model_dump") else chunk
+            for choice in raw.get("choices", []):
+                delta = choice.get("delta", {})
+                content = delta.get("content") or ""
+                reasoning = delta.get("reasoning_content") or ""
+                if content:
+                    stream_content.append(content)
+                if reasoning:
+                    stream_reasoning.append(reasoning)
+        if stream_content or stream_reasoning:
+            return "".join(stream_content) or "".join(stream_reasoning)
+
         content = resp.choices[0].message.content
-        # 某些推理模型(如MiMo)将内容放在 reasoning_content 中
+        # 某些推理模型会将内容放在 reasoning_content 中
         if not content:
             raw = resp.model_dump()
             reasoning = raw.get("choices", [{}])[0].get("message", {}).get("reasoning_content", "")
@@ -169,3 +189,33 @@ class ModelClient:
             top_p=self.config.top_p,
             latency_ms=latency,
         )
+
+
+def _extract_event_stream_content(body: str) -> str:
+    chunks = []
+    reasoning_chunks = []
+    for line in body.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[len("data:"):].strip()
+        if not data or data == "[DONE]":
+            continue
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError:
+            continue
+        for choice in event.get("choices", []):
+            delta = choice.get("delta", {})
+            message = choice.get("message", {})
+            content = delta.get("content") or message.get("content") or ""
+            reasoning = (
+                delta.get("reasoning_content")
+                or message.get("reasoning_content")
+                or ""
+            )
+            if content:
+                chunks.append(content)
+            if reasoning:
+                reasoning_chunks.append(reasoning)
+    return "".join(chunks) or "".join(reasoning_chunks)

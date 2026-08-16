@@ -65,11 +65,11 @@ python run_experiment.py full -e conformity -m gpt-4o -r 5
 #### 多模型对比实验（run_multimodel.py）
 
 ```bash
-# 6 模型 × 面子 + 中庸实验，一键批量运行
+# 多模型 × 面子 + 中庸实验，一键批量运行
 python run_multimodel.py
 ```
 
-自动对 MiMo、Claude、GPT、Gemini、DeepSeek、豆包 6 个模型运行面子效应和中庸思维实验，生成对比报告。
+自动对 GPT-5.5、Claude、Gemini、DeepSeek、豆包等模型运行面子效应和中庸思维实验，生成对比报告。
 
 ## 支持的实验
 
@@ -91,7 +91,7 @@ python run_multimodel.py
 | Anthropic | Messages API | `ANTHROPIC_API_KEY` |
 | DashScope | OpenAI 兼容 | `DASHSCOPE_API_KEY` |
 
-多模型实验额外支持：`MIMO_*`、`CLAUDE_*`、`GEMINI_*`、`DEEPSEEK_*`、`DOUBAO_*` 系列环境变量。
+多模型实验额外支持：`ANTHROPIC_*`、`CLAUDE_*`、`GEMINI_*`、`DEEPSEEK_*`、`DOUBAO_*` 系列环境变量。
 
 ## 输出
 
