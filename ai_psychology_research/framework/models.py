@@ -6,6 +6,7 @@ import logging
 import json
 from typing import Optional
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 logger = logging.getLogger(__name__)
 
@@ -35,7 +36,7 @@ class ModelResponse:
 
 
 class ModelClient:
-    """统一的模型调用客户端，支持 OpenAI / Anthropic / DashScope"""
+    """统一的模型调用客户端，支持 OpenAI / Anthropic / DashScope / Agent-im。"""
 
     def __init__(self, config: ModelConfig):
         self.config = config
@@ -43,7 +44,21 @@ class ModelClient:
         self._init_client()
 
     def _init_client(self):
-        if self.config.provider == "openai":
+        if self.config.provider == "agent-im-codex":
+            import httpx
+            from openai import OpenAI
+
+            api_key = self.config.api_key or os.getenv("AGENT_IM_API_KEY", "local-only")
+            base_url = self.config.base_url or os.getenv(
+                "AGENT_IM_BASE_URL", "http://127.0.0.1:3300/v1"
+            )
+            kwargs = {"api_key": api_key, "base_url": base_url}
+            if urlparse(base_url).hostname in {"127.0.0.1", "localhost", "::1"}:
+                kwargs["api_key"] = "local-only"
+                kwargs["http_client"] = httpx.Client(trust_env=False)
+            self._client = OpenAI(**kwargs)
+
+        elif self.config.provider == "openai":
             from openai import OpenAI
             api_key = self.config.api_key or os.getenv("OPENAI_API_KEY")
             base_url = self.config.base_url or os.getenv("OPENAI_BASE_URL")
@@ -77,7 +92,7 @@ class ModelClient:
         latency = (time.time() - start) * 1000
 
         return ModelResponse(
-            model=self.config.name,
+            model=self._result_model_name(),
             prompt=prompt,
             system_prompt=system_prompt,
             response=response,
@@ -99,7 +114,7 @@ class ModelClient:
             temperature=self.config.temperature,
             top_p=self.config.top_p,
             max_tokens=self.config.max_tokens,
-            timeout=60,
+            timeout=120 if self.config.provider == "agent-im-codex" else 60,
             stream=True,
         )
         if isinstance(resp, str):
@@ -180,7 +195,7 @@ class ModelClient:
         prompt_str = "\n".join([f"[{m['role']}]: {m['content']}" for m in messages])
 
         return ModelResponse(
-            model=self.config.name,
+            model=self._result_model_name(),
             prompt=prompt_str,
             system_prompt=system_prompt,
             response=response,
@@ -189,6 +204,11 @@ class ModelClient:
             top_p=self.config.top_p,
             latency_ms=latency,
         )
+
+    def _result_model_name(self) -> str:
+        if self.config.provider == "agent-im-codex":
+            return f"Agent-im/Codex ({self.config.name})"
+        return self.config.name
 
 
 def _extract_event_stream_content(body: str) -> str:

@@ -26,6 +26,9 @@ import argparse
 import sys
 import os
 from pathlib import Path
+from dotenv import load_dotenv
+
+load_dotenv(Path(__file__).parent / ".env")
 
 # 确保项目根目录在 path 中
 sys.path.insert(0, str(Path(__file__).parent))
@@ -58,6 +61,13 @@ DEFAULT_MODELS = [
     {"name": _env("DASHSCOPE_MODEL_NAME", "qwen-plus"), "provider": "dashscope",
      "api_key_env": "DASHSCOPE_API_KEY", "base_url_env": "DASHSCOPE_BASE_URL"},
 ]
+
+AGENT_IM_MODEL = {
+    "name": _env("AGENT_IM_MODEL", "codex-login/gpt-5.5"),
+    "provider": "agent-im-codex",
+    "api_key_env": "AGENT_IM_API_KEY",
+    "base_url_env": "AGENT_IM_BASE_URL",
+}
 
 
 def get_experiment_class(name: str):
@@ -116,18 +126,21 @@ def cmd_run(args):
     """运行实验"""
     # 确定使用哪些模型
     if args.model:
-        # 单模型：按名称在默认列表中查找，找不到则根据名称推断 provider
-        match = next((m for m in DEFAULT_MODELS if m["name"] == args.model), None)
-        if match:
-            model_configs = [_build_model_config(match)]
+        if args.model == "agent-im-codex":
+            model_configs = [_build_model_config(AGENT_IM_MODEL)]
         else:
-            provider = "anthropic" if "claude" in args.model else "openai"
-            api_key_env = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
-            model_configs = [ModelConfig(
-                name=args.model, provider=provider,
-                api_key=_env(api_key_env),
-                base_url=_env("OPENAI_BASE_URL"),
-            )]
+            # 单模型：按名称在默认列表中查找，找不到则根据名称推断 provider
+            match = next((m for m in DEFAULT_MODELS if m["name"] == args.model), None)
+            if match:
+                model_configs = [_build_model_config(match)]
+            else:
+                provider = "anthropic" if "claude" in args.model else "openai"
+                api_key_env = "ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY"
+                model_configs = [ModelConfig(
+                    name=args.model, provider=provider,
+                    api_key=_env(api_key_env),
+                    base_url=_env("OPENAI_BASE_URL"),
+                )]
     else:
         model_configs = [_build_model_config(m) for m in DEFAULT_MODELS]
 

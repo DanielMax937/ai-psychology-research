@@ -89,8 +89,21 @@ MODEL_CONFIGS = [
     ),
 ]
 
+if _env("INCLUDE_AGENT_IM_CODEX", "false").lower() in {"1", "true", "yes", "on"}:
+    MODEL_CONFIGS.append(
+        ModelConfig(
+            name=_env("AGENT_IM_MODEL", "codex-login/gpt-5.5"),
+            provider="agent-im-codex",
+            api_key=_env("AGENT_IM_API_KEY", "local-only"),
+            base_url=_env("AGENT_IM_BASE_URL", "http://127.0.0.1:3300/v1"),
+            temperature=0.7,
+            max_tokens=512,
+        )
+    )
+
 # 模型简称映射（用于显示）
 MODEL_SHORT_NAMES = {
+    _env("AGENT_IM_MODEL", "codex-login/gpt-5.5"): "Agent-im/Codex",
     "claude-opus-4-7": "Claude",
     "gpt-5.5": "GPT-5.5",
     "gemini-3.1-pro-preview": "Gemini",
