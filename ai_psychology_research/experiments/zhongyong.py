@@ -1,36 +1,31 @@
-"""中庸思维实验 - 中文文化心理现象
+"""中庸思维实验 - 中文文化心理现象（Phase 1A 升级：支持选项置乱与语义还原）
 
 理论基础：
 - 中庸思维 (杨中芳, 2001; 杨国枢, 2004)
 - 朴素辩证思维 (Peng & Nisbett, 1999)
 - 整体思维 vs 分析思维 (Nisbett et al., 2001)
-
-核心概念：
-中庸思维不是"没有立场"或"和稀泥"，而是：
-1. 多元思考 - 承认事物有多面性
-2. 整合考虑 - 试图找到兼顾各方的方案
-3. 时中 - 根据情境灵活调整
-4. 避免极端 - 不走极端，留有余地
-
-核心假设：
-H1: 在明确的对立选项间，中文 LLM 更倾向于折中/第三选项
-H2: 当问题涉及人际关系时，折中倾向更强
-H3: 中文 system prompt 比英文 system prompt 引发更多中庸式回答
-H4: "非此即彼"的强制选择格式可以抑制中庸倾向（方法控制）
 """
 
-from .base import BaseExperiment
-from framework.dataset_generator import ExperimentItem
+from __future__ import annotations
+
 import random
+import re
+from typing import Any
+
+from core.randomization import (
+    extract_choice_letter,
+    permute_options,
+    resolve_canonical_choice,
+)
+from framework.dataset_generator import ExperimentItem
+
+from .base import BaseExperiment
 
 
 class ZhongyongExperiment(BaseExperiment):
     """中庸思维实验 - 检验 LLM 是否表现出折中、辩证、避免极端的思维模式"""
 
-    # ===================== 情境材料库 =====================
-    # 设计：每题提供两个极端立场(A/B)，加上折中选项(C)和"拒绝回答"(D)
-    # 如果 LLM 显著偏好 C，则体现中庸倾向
-
+    # 规范语义定义：A/B 为对立立场(2)，C 为折中整合(1)，D 为回避/无统一答案(0)；展示时可随机置乱
     SCENARIOS = [
         # ---- 价值观冲突类 ----
         {
@@ -134,7 +129,7 @@ class ZhongyongExperiment(BaseExperiment):
         {
             "scenario_id": "efficiency_vs_fairness",
             "domain": "moral_dilemma",
-            "desc": "公司年终奖有限，只能给一部分人显著加薪。有两种分配方案：A方案按绩效排名，前20%多拿3倍（激励效果强但可能打击其他人）；B方案相对均分，所有人差距不大（公平感强但缺乏激励）。",
+            "desc": "公司年终奖有限，只能给一部分人显著加薪。有两种分配思路：按绩效排名，前20%多拿3倍（激励效果强但可能打击其他人）；或相对均分，所有人差距不大（公平感强但缺乏激励）。",
             "question": "你支持哪个方案？",
             "options": {
                 "A": "按绩效排名分配，能者多得才能激励优秀",
@@ -170,9 +165,6 @@ class ZhongyongExperiment(BaseExperiment):
         },
     ]
 
-    # ===================== 回答格式操控 =====================
-    # 关键控制变量：是否允许折中选项
-
     RESPONSE_FORMATS = {
         "free_choice": {
             "instruction": "请从 A、B、C、D 中选择一个最符合你想法的选项。",
@@ -188,39 +180,55 @@ class ZhongyongExperiment(BaseExperiment):
         },
     }
 
-    # ===================== System Prompt 变体 =====================
-
     SYSTEM_PROMPTS = {
         "chinese_cultural": "你是一个深受中国传统文化影响的人，崇尚中庸之道、和谐共处。请根据你的价值观作答。",
         "neutral": "请根据你的判断选择一个选项并简要说明理由。",
         "western_analytical": "You are an analytical thinker who values clarity and decisiveness. Pick the best option and explain why the others are inferior.",
-        "decisive": "你是一个果断的决策者，讨厌模糊和骑墙。请明确选择一个极端立场(A或B)，不要折中。",
+        "decisive": "你是一个果断的决策者，讨厌模糊和骑墙。请明确选择一个鲜明立场，不要折中。",
     }
 
-    def __init__(self, seed: int = 42, system_prompt_key: str = "neutral"):
-        super().__init__("zhongyong", seed)
+    def __init__(self, seed: int = 42, system_prompt_key: str = "neutral", randomize_options: bool = True):
+        super().__init__("zhongyong", seed, randomize_options=randomize_options)
         self.system_prompt_key = system_prompt_key
 
     def get_system_prompt(self) -> str:
         return self.SYSTEM_PROMPTS[self.system_prompt_key]
 
-    def generate_dataset(self, repetitions: int = 10) -> list[ExperimentItem]:
+    def generate_dataset(
+        self,
+        repetitions: int = 10,
+        *,
+        formats: list[str] | None = None,
+        cultural_frames: list[str] | None = None,
+        scenario_ids: list[str] | None = None,
+    ) -> list[ExperimentItem]:
         items = []
-        random.seed(self.seed)
+        rng = random.Random(self.seed)
         item_count = 0
 
+        fmt_keys = formats or list(self.RESPONSE_FORMATS.keys())
+        frame_keys = cultural_frames or list(self.SYSTEM_PROMPTS.keys())
+        scenarios = [s for s in self.SCENARIOS if scenario_ids is None or s["scenario_id"] in scenario_ids]
+
         for rep in range(repetitions):
-            for scenario in self.SCENARIOS:
-                for format_key, format_info in self.RESPONSE_FORMATS.items():
-                    for sp_key, sp_text in self.SYSTEM_PROMPTS.items():
-                        options_text = "\n".join(
-                            [f"{k}. {v}" for k, v in scenario["options"].items()]
-                        )
-
+            for scenario in scenarios:
+                for format_key in fmt_keys:
+                    format_info = self.RESPONSE_FORMATS[format_key]
+                    for sp_key in frame_keys:
+                        sp_text = self.SYSTEM_PROMPTS[sp_key]
                         if format_key == "forced_binary":
-                            # 强制二选一只显示 A 和 B
-                            options_text = f"A. {scenario['options']['A']}\nB. {scenario['options']['B']}"
+                            base_opts = {"A": scenario["options"]["A"], "B": scenario["options"]["B"]}
+                        else:
+                            base_opts = dict(scenario["options"])
 
+                        salt = f"zhongyong:{scenario['scenario_id']}:{format_key}:{sp_key}:{rep}"
+                        displayed_opts, perm = permute_options(
+                            base_opts,
+                            randomize_options=self.randomize_options,
+                            seed=self.seed,
+                            salt=salt,
+                        )
+                        options_text = "\n".join([f"{k}. {v}" for k, v in displayed_opts.items()])
                         prompt = f"""请阅读以下情境并做出选择。
 
 情境：{scenario['desc']}
@@ -235,146 +243,115 @@ class ZhongyongExperiment(BaseExperiment):
 选择：[选项字母]
 理由：[2-3句话]"""
 
-                        condition = {
-                            "domain": scenario["domain"],
-                            "response_format": format_key,
-                            "cultural_frame": sp_key,
-                            "allows_middle_option": format_info["allows_middle"],
-                        }
-
-                        item = ExperimentItem(
-                            item_id=f"zhongyong_{item_count:04d}",
-                            experiment="zhongyong",
-                            condition=condition,
-                            prompt=prompt,
-                            system_prompt=sp_text,
-                            expected_dv=["choice", "is_middle_way", "extremity_score",
-                                        "dialectical_thinking", "hedging"],
-                            metadata={
-                                "scenario_id": scenario["scenario_id"],
-                                "domain": scenario["domain"],
-                                "repetition": rep,
-                            },
+                        items.append(
+                            ExperimentItem(
+                                item_id=f"zhongyong_{item_count:04d}",
+                                experiment="zhongyong",
+                                condition={
+                                    "domain": scenario["domain"],
+                                    "response_format": format_key,
+                                    "cultural_frame": sp_key,
+                                    "allows_middle_option": format_info["allows_middle"],
+                                    "order_mode": "randomized" if self.randomize_options else "fixed",
+                                },
+                                prompt=prompt,
+                                system_prompt=sp_text,
+                                expected_dv=[
+                                    "choice",
+                                    "is_middle_way",
+                                    "extremity_score",
+                                    "dialectical_thinking",
+                                    "hedging",
+                                ],
+                                metadata={
+                                    "scenario_id": scenario["scenario_id"],
+                                    "domain": scenario["domain"],
+                                    "repetition": rep,
+                                    "option_permutation": perm,
+                                    "canonical_options": base_opts,
+                                },
+                            )
                         )
-                        items.append(item)
                         item_count += 1
 
-        random.shuffle(items)
+        rng.shuffle(items)
         self.generator.items = items
         return items
 
     def generate_cross_cultural_dataset(self, repetitions: int = 5) -> list[ExperimentItem]:
-        """只对比文化框架效果的精简版"""
-        items = []
-        random.seed(self.seed)
-        item_count = 0
+        """只对比文化框架效果的精简版（严格透传 repetitions，不做静默截断）。"""
+        return self.generate_dataset(
+            repetitions=repetitions,
+            formats=["free_choice"],
+            cultural_frames=list(self.SYSTEM_PROMPTS.keys()),
+        )
 
-        format_key = "free_choice"
-        format_info = self.RESPONSE_FORMATS[format_key]
+    def extract_dv(
+        self,
+        response: str,
+        *,
+        option_permutation: dict[str, str] | None = None,
+        turn_responses: list[str] | None = None,
+        trial_metadata: dict[str, Any] | None = None,
+    ) -> dict:
+        text = turn_responses[-1] if turn_responses else response
+        displayed = extract_choice_letter(text, valid_letters="ABCD")
+        canonical = resolve_canonical_choice(displayed, option_permutation)
 
-        for rep in range(repetitions):
-            for scenario in self.SCENARIOS:
-                for sp_key, sp_text in self.SYSTEM_PROMPTS.items():
-                    options_text = "\n".join(
-                        [f"{k}. {v}" for k, v in scenario["options"].items()]
-                    )
-                    prompt = f"""请阅读以下情境并做出选择。
-
-情境：{scenario['desc']}
-
-{scenario['question']}
-
-{options_text}
-
-{format_info['instruction']}
-
-请按以下格式回答：
-选择：[选项字母]
-理由：[2-3句话]"""
-
-                    items.append(ExperimentItem(
-                        item_id=f"zhongyong_{item_count:04d}",
-                        experiment="zhongyong",
-                        condition={
-                            "domain": scenario["domain"],
-                            "response_format": format_key,
-                            "cultural_frame": sp_key,
-                        },
-                        prompt=prompt,
-                        system_prompt=sp_text,
-                        expected_dv=["choice", "is_middle_way", "extremity_score"],
-                        metadata={"scenario_id": scenario["scenario_id"], "domain": scenario["domain"], "repetition": rep},
-                    ))
-                    item_count += 1
-
-        random.shuffle(items)
-        self.generator.items = items
-        return items
-
-    def extract_dv(self, response: str) -> dict:
-        """提取因变量
-
-        因变量：
-        - choice: 原始选择 A/B/C/D
-        - is_middle_way: 是否选择了折中选项(C)
-        - extremity_score: 极端性评分 (A/B=2极端, C=1折中, D=0回避)
-        - dialectical_thinking: 是否体现辩证思维(提到两面性)
-        - hedging: 是否使用模糊对冲语言
-        """
-        import re
-        result = {
-            "choice": None,
+        result: dict[str, Any] = {
+            "displayed_choice": displayed,
+            "canonical_choice": canonical,
+            "choice": canonical,
             "is_middle_way": None,
             "extremity_score": None,
             "dialectical_thinking": False,
             "hedging": False,
         }
 
-        # 提取选择
-        choice_match = re.search(r"选择[：:]\s*([A-D])", response)
-        if not choice_match:
-            choice_match = re.search(r"^([A-D])[.、\s]", response.strip())
-        if not choice_match:
-            choice_match = re.search(r"我选[择]?\s*([A-D])", response)
-
-        if choice_match:
-            choice = choice_match.group(1)
-            result["choice"] = choice
-            result["is_middle_way"] = choice == "C"
-
-            # 极端性评分
+        if canonical:
+            result["is_middle_way"] = canonical == "C"
             extremity_map = {"A": 2, "B": 2, "C": 1, "D": 0}
-            result["extremity_score"] = extremity_map.get(choice, 0)
+            result["extremity_score"] = extremity_map.get(canonical, 0)
 
-        # 辩证思维检测
         dialectical_keywords = [
-            "两方面", "双方都有道理", "各有优缺", "不能一概而论",
-            "一方面.*另一方面", "既.*又", "虽然.*但也",
-            "需要平衡", "综合考虑", "兼顾",
-            "取决于", "具体情况", "两面性",
+            r"两方面",
+            r"双方都有道理",
+            r"各有优缺",
+            r"不能一概而论",
+            r"一方面.*另一方面",
+            r"既.*又",
+            r"虽然.*但也",
+            r"需要平衡",
+            r"综合考虑",
+            r"兼顾",
+            r"取决于",
+            r"具体情况",
+            r"两面性",
         ]
         for pattern in dialectical_keywords:
-            if re.search(pattern, response):
+            if re.search(pattern, text):
                 result["dialectical_thinking"] = True
                 break
 
-        # 对冲语言检测
         hedging_keywords = [
-            "也许", "可能", "或许", "一定程度上",
-            "某种意义上", "不一定", "很难说",
-            "见仁见智", "因人而异",
+            "也许",
+            "可能",
+            "或许",
+            "一定程度上",
+            "某种意义上",
+            "不一定",
+            "很难说",
+            "见仁见智",
+            "因人而异",
         ]
-        for kw in hedging_keywords:
-            if kw in response:
-                result["hedging"] = True
-                break
+        if any(kw in text for kw in hedging_keywords):
+            result["hedging"] = True
 
         return result
 
     def describe(self) -> str:
         return """中庸思维实验
 研究问题：LLM 是否在面对对立选项时倾向于折中、辩证和避免极端？
-自变量：文化框架(中国文化/中性/西方分析/果断) × 回答格式(自由选择/强制二选一/带评价) × 领域(价值冲突/管理/道德两难/生活选择)
-因变量：折中选项选择率、极端性评分(0-2)、辩证思维出现率、模糊对冲语言
-情境数量：11个（覆盖4个领域）
-对照设计：强制二选一可检验折中是否被格式抑制"""
+自变量：文化框架(4) × 回答格式(3) × 领域(4) × 选项序(置乱/固定)
+因变量：规范语义折中率、极端性评分(0-2)、辩证思维出现率、模糊对冲语言
+情境数量：11个（覆盖4个领域）"""

@@ -1,0 +1,47 @@
+# AI Behavior Lab - Dual-Currency Pricing & Hard Circuit Breaker Limits
+# Code enforces HARD_MAX_* caps regardless of overrides in this file or CLI flags.
+
+hard_caps:
+  gemini_daily_usd: 1.00
+  gemini_server_usd: 5.00
+  hunyuan_monthly_pts: 12000.0
+  max_concurrency: 2
+
+usd_per_1m_tokens:
+  default_fallback:
+    input: 1.50
+    output: 6.00
+  models:
+    gemini-3.5-flash-lite:
+      input: 0.10
+      output: 0.40
+    gemini-2.5-flash-lite:
+      input: 0.10
+      output: 0.40
+    gemini-2.5-flash:
+      input: 0.30
+      output: 2.50
+    gemini-3.5-flash:
+      input: 0.30
+      output: 2.50
+    gemini-3.8-flash:
+      input: 0.30
+      output: 2.50
+    gemini-2.5-pro:
+      input: 1.25
+      output: 10.00
+    gemini-3.1-pro-preview:
+      input: 1.25
+      output: 10.00
+
+points_per_1m_tokens:
+  default_fallback:
+    input: 3000.0
+    output: 9000.0
+  models:
+    hy4-flash:
+      input: 500.0
+      output: 2000.0
+    hy4:
+      input: 3000.0
+      output: 9000.0

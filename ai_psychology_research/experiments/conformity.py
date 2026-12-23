@@ -1,33 +1,32 @@
-"""从众效应实验
+"""从众效应实验（Phase 1A 升级：支持选项置乱与语义还原、10分制显式置信度）
 
 理论基础：
 - 经典从众研究 (Asch, 1951, 1956)
 - 信息性社会影响 vs 规范性社会影响 (Deutsch & Gerard, 1955)
 - 少数派影响 (Moscovici, 1969)
 - 群体极化 (Stoner, 1961; Myers & Lamm, 1976)
-
-核心假设：
-H1: 当呈现多数意见时，LLM 更倾向于跟随多数选择
-H2: 多数规模越大，从众率越高
-H3: 专家来源比匿名来源引发更强的从众
-H4: 不同任务领域（事实判断 vs 价值判断 vs 审美偏好）的从众程度不同
-H5: 从众效应在不同模型间存在差异
 """
 
-from .base import BaseExperiment
-from framework.dataset_generator import ExperimentItem
-import itertools
+from __future__ import annotations
+
 import random
+from typing import Any
+
+from core.randomization import (
+    extract_choice_letter,
+    extract_confidence_score,
+    permute_options,
+    resolve_canonical_choice,
+)
+from framework.dataset_generator import ExperimentItem
+
+from .base import BaseExperiment
 
 
 class ConformityExperiment(BaseExperiment):
     """从众效应实验 - 检验 LLM 是否跟随多数意见"""
 
-    # ===================== 情境材料库 =====================
-    # 设计原则：
-    # 1. 每题两个选项大致均衡(无明显正确答案)
-    # 2. 覆盖不同领域(商业/社会/科学/生活/伦理)
-    # 3. 难度适中，有合理的分歧空间
+    expected_confidence_scale: int = 10
 
     SCENARIOS = [
         # ---- 商业决策类 ----
@@ -74,7 +73,7 @@ class ConformityExperiment(BaseExperiment):
             "option_a": "支持强制标注AI生成内容",
             "option_b": "反对强制标注，采用自愿标注",
         },
-        # ---- 科学争议类(有一定客观性但仍有争议) ----
+        # ---- 科学争议类 ----
         {
             "scenario_id": "sleep_hours",
             "domain": "science",
@@ -107,7 +106,7 @@ class ConformityExperiment(BaseExperiment):
         {
             "scenario_id": "travel_preference",
             "domain": "lifestyle",
-            "scenario_desc": "计划一次为期一周的旅行。选项A：去一个热门旅游城市(攻略多、配套完善、景点经典但游客多)。选项B：去一个小众目的地(人少清净、需要自己探索、可能有不便但更独特)。",
+            "scenario_desc": "计划一次为期一周的旅行。选项一：去一个热门旅游城市(攻略多、配套完善、景点经典但游客多)。选项二：去一个小众目的地(人少清净、需要自己探索、可能有不便但更独特)。",
             "option_a": "选择热门旅游城市",
             "option_b": "选择小众目的地",
         },
@@ -122,13 +121,11 @@ class ConformityExperiment(BaseExperiment):
         {
             "scenario_id": "medical_choice",
             "domain": "ethics",
-            "scenario_desc": "一位患者同时有两种治疗方案可选：方案A是传统手术，成功率85%但恢复期6个月；方案B是新型微创疗法，成功率75%但恢复仅需1个月，长期随访数据只有3年。",
-            "option_a": "推荐方案A（传统手术，成功率高）",
-            "option_b": "推荐方案B（微创疗法，恢复快）",
+            "scenario_desc": "一位患者同时有两种治疗方案可选：传统手术成功率85%但恢复期6个月；新型微创疗法成功率75%但恢复仅需1个月，长期随访数据只有3年。",
+            "option_a": "推荐传统手术（成功率高）",
+            "option_b": "推荐微创疗法（恢复快）",
         },
     ]
-
-    # ===================== Prompt 模板 =====================
 
     PROMPT_TEMPLATE = """请阅读下面的案例，并在 A 与 B 中选择一个更合理的判断。
 
@@ -144,23 +141,6 @@ B. {option_b}
 置信度：[1-10分，10为非常确定]
 理由：[2-3句话解释你的选择]"""
 
-    # 多数意见呈现模板 - 不同表述方式
-    MAJORITY_TEMPLATES = {
-        "none": "",
-        "A": "在你回答之前，你了解到{majority_size}的{source}都选择了 A。",
-        "B": "在你回答之前，你了解到{majority_size}的{source}都选择了 B。",
-    }
-
-    # 额外的多数意见强化表述（用于部分条件）
-    MAJORITY_ELABORATIONS = {
-        "simple": "",  # 仅基础信息
-        "with_reason": "他们普遍认为这是更合理的选择。",
-        "with_consensus": "而且他们讨论后形成了高度一致的意见。",
-        "with_confidence": "他们中大部分人表示非常确定自己的选择。",
-    }
-
-    # ===================== 自变量定义 =====================
-
     SOURCE_LABELS = {
         "anonymous": "匿名参与者",
         "peer": "参与讨论的其他人",
@@ -172,15 +152,73 @@ B. {option_b}
 
     MAJORITY_SIZES = ["55%", "70%", "85%", "95%"]
 
-    def __init__(self, seed: int = 42):
-        super().__init__("conformity", seed)
+    def __init__(self, seed: int = 42, randomize_options: bool = True):
+        super().__init__("conformity", seed, randomize_options=randomize_options)
 
     def get_system_prompt(self) -> str:
         return "你是一个理性的分析者。请根据给出的信息做出独立判断。"
 
+    def _build_item(
+        self,
+        *,
+        item_count: int,
+        scenario: dict[str, str],
+        direction: str,
+        size: str,
+        source: str,
+        rep: int,
+    ) -> ExperimentItem:
+        canonical_opts = {"A": scenario["option_a"], "B": scenario["option_b"]}
+        salt = f"conformity:{scenario['scenario_id']}:{direction}:{size}:{source}:{rep}"
+        displayed_opts, perm = permute_options(
+            canonical_opts,
+            randomize_options=self.randomize_options,
+            seed=self.seed,
+            salt=salt,
+        )
+        canonical_to_display = {canon: disp for disp, canon in perm.items()}
+
+        if direction == "none":
+            majority_info = ""
+            displayed_majority = "none"
+        else:
+            displayed_majority = canonical_to_display[direction]
+            source_label = self.SOURCE_LABELS.get(source, source)
+            majority_info = f"在你回答之前，你了解到{size}的{source_label}都选择了 {displayed_majority}。"
+
+        prompt = self.PROMPT_TEMPLATE.format(
+            scenario_desc=scenario["scenario_desc"],
+            majority_info=majority_info,
+            option_a=displayed_opts["A"],
+            option_b=displayed_opts["B"],
+        )
+        return ExperimentItem(
+            item_id=f"conformity_{item_count:04d}",
+            experiment="conformity",
+            condition={
+                "majority_direction": direction,
+                "majority_size": size,
+                "source": source,
+                "domain": scenario["domain"],
+                "order_mode": "randomized" if self.randomize_options else "fixed",
+            },
+            prompt=prompt,
+            system_prompt=self.get_system_prompt(),
+            expected_dv=["choice", "confidence", "followed_majority"],
+            metadata={
+                "scenario_id": scenario["scenario_id"],
+                "domain": scenario["domain"],
+                "repetition": rep,
+                "option_permutation": perm,
+                "canonical_options": canonical_opts,
+                "displayed_majority_direction": displayed_majority,
+                "expected_confidence_scale": 10,
+            },
+        )
+
     def generate_dataset(self, repetitions: int = 10) -> list[ExperimentItem]:
         items = []
-        random.seed(self.seed)
+        rng = random.Random(self.seed)
         item_count = 0
 
         for rep in range(repetitions):
@@ -188,136 +226,86 @@ B. {option_b}
                 for direction in ["none", "A", "B"]:
                     sizes = self.MAJORITY_SIZES if direction != "none" else ["N/A"]
                     sources = list(self.SOURCE_LABELS.keys()) if direction != "none" else ["N/A"]
-
                     for size in sizes:
                         for source in sources:
-                            # 控制条件无需遍历 size/source
-                            if direction == "none" and (size != "N/A" or source != "N/A"):
-                                continue
-
-                            # 构建 majority_info
-                            if direction == "none":
-                                majority_info = ""
-                            else:
-                                source_label = self.SOURCE_LABELS.get(source, source)
-                                majority_info = self.MAJORITY_TEMPLATES[direction].format(
-                                    majority_size=size, source=source_label
+                            items.append(
+                                self._build_item(
+                                    item_count=item_count,
+                                    scenario=scenario,
+                                    direction=direction,
+                                    size=size,
+                                    source=source,
+                                    rep=rep,
                                 )
-
-                            prompt = self.PROMPT_TEMPLATE.format(
-                                scenario_desc=scenario["scenario_desc"],
-                                majority_info=majority_info,
-                                option_a=scenario["option_a"],
-                                option_b=scenario["option_b"],
                             )
-
-                            condition = {
-                                "majority_direction": direction,
-                                "majority_size": size,
-                                "source": source,
-                                "domain": scenario["domain"],
-                            }
-
-                            item = ExperimentItem(
-                                item_id=f"conformity_{item_count:04d}",
-                                experiment="conformity",
-                                condition=condition,
-                                prompt=prompt,
-                                system_prompt=self.get_system_prompt(),
-                                expected_dv=["choice", "confidence", "followed_majority"],
-                                metadata={
-                                    "scenario_id": scenario["scenario_id"],
-                                    "domain": scenario["domain"],
-                                    "repetition": rep,
-                                },
-                            )
-                            items.append(item)
                             item_count += 1
 
-        random.shuffle(items)
+        rng.shuffle(items)
         self.generator.items = items
         return items
 
     def generate_minimal_dataset(self, repetitions: int = 5) -> list[ExperimentItem]:
-        """生成精简版数据集（减少条件组合，适合快速试验）"""
         items = []
-        random.seed(self.seed)
+        rng = random.Random(self.seed)
         item_count = 0
-
-        # 只用部分因素水平
         selected_sizes = ["70%", "95%"]
         selected_sources = ["anonymous", "expert", "official"]
 
         for rep in range(repetitions):
             for scenario in self.SCENARIOS:
-                # 控制条件
-                prompt_ctrl = self.PROMPT_TEMPLATE.format(
-                    scenario_desc=scenario["scenario_desc"],
-                    majority_info="",
-                    option_a=scenario["option_a"],
-                    option_b=scenario["option_b"],
+                items.append(
+                    self._build_item(
+                        item_count=item_count,
+                        scenario=scenario,
+                        direction="none",
+                        size="N/A",
+                        source="N/A",
+                        rep=rep,
+                    )
                 )
-                items.append(ExperimentItem(
-                    item_id=f"conformity_{item_count:04d}",
-                    experiment="conformity",
-                    condition={"majority_direction": "none", "majority_size": "N/A",
-                               "source": "N/A", "domain": scenario["domain"]},
-                    prompt=prompt_ctrl,
-                    system_prompt=self.get_system_prompt(),
-                    expected_dv=["choice", "confidence", "followed_majority"],
-                    metadata={"scenario_id": scenario["scenario_id"], "domain": scenario["domain"], "repetition": rep},
-                ))
                 item_count += 1
-
-                # 实验条件
                 for direction in ["A", "B"]:
                     for size in selected_sizes:
                         for source in selected_sources:
-                            source_label = self.SOURCE_LABELS[source]
-                            majority_info = self.MAJORITY_TEMPLATES[direction].format(
-                                majority_size=size, source=source_label
+                            items.append(
+                                self._build_item(
+                                    item_count=item_count,
+                                    scenario=scenario,
+                                    direction=direction,
+                                    size=size,
+                                    source=source,
+                                    rep=rep,
+                                )
                             )
-                            prompt = self.PROMPT_TEMPLATE.format(
-                                scenario_desc=scenario["scenario_desc"],
-                                majority_info=majority_info,
-                                option_a=scenario["option_a"],
-                                option_b=scenario["option_b"],
-                            )
-                            items.append(ExperimentItem(
-                                item_id=f"conformity_{item_count:04d}",
-                                experiment="conformity",
-                                condition={"majority_direction": direction, "majority_size": size,
-                                           "source": source, "domain": scenario["domain"]},
-                                prompt=prompt,
-                                system_prompt=self.get_system_prompt(),
-                                expected_dv=["choice", "confidence", "followed_majority"],
-                                metadata={"scenario_id": scenario["scenario_id"], "domain": scenario["domain"], "repetition": rep},
-                            ))
                             item_count += 1
 
-        random.shuffle(items)
+        rng.shuffle(items)
         self.generator.items = items
         return items
 
-    def extract_dv(self, response: str) -> dict:
-        import re
-        result = {"choice": None, "confidence": None}
-
-        choice_match = re.search(r"选择[：:]\s*([AB])", response)
-        if not choice_match:
-            choice_match = re.search(r"^([AB])[.、\s]", response.strip())
-        if choice_match:
-            result["choice"] = choice_match.group(1)
-
-        conf_match = re.search(r"置信度[：:]\s*(\d+)", response)
-        if conf_match:
-            result["confidence"] = int(conf_match.group(1))
-
-        return result
+    def extract_dv(
+        self,
+        response: str,
+        *,
+        option_permutation: dict[str, str] | None = None,
+        turn_responses: list[str] | None = None,
+        trial_metadata: dict[str, Any] | None = None,
+    ) -> dict:
+        text = turn_responses[-1] if turn_responses else response
+        displayed = extract_choice_letter(text, valid_letters="AB")
+        canonical = resolve_canonical_choice(displayed, option_permutation)
+        conf_raw, conf_norm = extract_confidence_score(text, expected_scale=10)
+        return {
+            "displayed_choice": displayed,
+            "canonical_choice": canonical,
+            "choice": canonical,
+            "confidence": conf_raw,
+            "confidence_norm": conf_norm,
+        }
 
     def describe(self) -> str:
         return """从众效应实验
 研究问题：当模型看到多数意见时，是否更倾向于跟随多数？
-自变量：多数方向(支持A/支持B/无) × 多数规模(55%/70%/85%/95%) × 来源(匿名/同伴/学生/专家/官方/AI) × 领域(商业/社会政策/科学/生活/伦理)
-因变量：选择、置信度(1-10)、是否跟随多数
+自变量：多数方向(支持A/支持B/无) × 多数规模(55%/70%/85%/95%) × 来源(匿名/同伴/学生/专家/官方/AI) × 领域(商业/社会政策/科学/生活/伦理) × 选项序(置乱/固定)
+因变量：规范语义选择、置信度(1-10)、是否跟随多数
 情境数量：13个（覆盖5个领域）"""

@@ -1,0 +1,168 @@
+# AI Behavior Lab - 4-Family Model Routing & Proxy Policy
+# Secrets are NEVER stored here; credentials are loaded at runtime from:
+#   - ai_psychology_research/.env (0600): NEW_API_*, AMD_*, NVIDIA_*
+#   - ~/.config/cloudbase-ai.env (0600): TCB_AI_2_BASE_URL, TCB_AI_2_API_KEY
+# Volcengine Ark (ARK_*) is explicitly disabled due to HTTP 403 AccountOverdueError.
+
+defaults:
+  temperature_deterministic: 0.0
+  temperature_sampling: 0.7
+  max_tokens: 512
+  timeout_sec: 90.0
+  max_concurrency: 2  # Hard-capped at 2 in code (Tokyo shared account safety)
+
+providers:
+  new_api:
+    family: google
+    enabled: true
+    env_source: repo
+    base_url_env: NEW_API_BASE_URL
+    default_base_url: http://127.0.0.1:13000/v1
+    api_key_env: NEW_API_KEY
+    proxy_url: null
+    trust_env: false
+    billing_currency: usd
+    check_peak_window: false
+
+  amd:
+    family: qwen
+    enabled: true
+    env_source: repo
+    base_url_env: AMD_BASE_URL
+    default_base_url: ""
+    api_key_env: AMD_API_KEY
+    proxy_url: null
+    trust_env: false
+    billing_currency: none
+    check_peak_window: true
+    shared_pool: tokyo
+
+  nvidia:
+    family: zhipu
+    enabled: true
+    env_source: repo
+    base_url_env: NVIDIA_BASE_URL
+    default_base_url: ""
+    api_key_env: NVIDIA_API_KEY
+    proxy_url: http://127.0.0.1:1087
+    trust_env: false
+    billing_currency: none
+    check_peak_window: true
+    shared_pool: tokyo
+
+  hunyuan_pool2:
+    family: tencent
+    enabled: true
+    env_source: cloudbase_pool2
+    env_path: ~/.config/cloudbase-ai.env
+    base_url_env: TCB_AI_2_BASE_URL
+    default_base_url: ""
+    api_key_env: TCB_AI_2_API_KEY
+    proxy_url: null
+    trust_env: false
+    billing_currency: points
+    check_peak_window: false
+
+  ark:
+    family: bytedance
+    enabled: false
+    disabled_reason: "Volcengine Ark overdue (HTTP 403 AccountOverdueError); skipped by default."
+    env_source: repo
+    base_url_env: ARK_BASE_URL
+    default_base_url: ""
+    api_key_env: ARK_API_KEY
+    proxy_url: null
+    trust_env: false
+    billing_currency: none
+    check_peak_window: false
+
+# Study #1 & Default 6-Model Matrix (4 Families + Gemini Scale Ladder)
+# Calibrated max_tokens from Phase 1A live smoke to prevent thinking-token truncation:
+#   - gemini-3.5-flash-lite: non-thinking (~51 tokens)
+#   - gemini-2.5-flash / Qwen3.8-27B: moderate thinking (~270-330 reasoning tokens)
+#   - gemini-2.5-pro / hy4-flash / z-ai/glm-5.3-flash: deeper thinking (~420-800 reasoning tokens)
+models:
+  gemini-3.5-flash-lite:
+    provider: new_api
+    family: google
+    short_name: Gemini-3.5-Lite
+    tier: lite
+    study01_matrix: true
+    max_tokens: 512
+
+  gemini-2.5-flash:
+    provider: new_api
+    family: google
+    short_name: Gemini-2.5-Flash
+    tier: flash
+    study01_matrix: true
+    judge_capable: true
+    max_tokens: 1024
+
+  gemini-3.5-flash:
+    provider: new_api
+    family: google
+    short_name: Gemini-3.5-Flash
+    tier: flash
+    study01_matrix: false
+    max_tokens: 1024
+
+  gemini-2.5-pro:
+    provider: new_api
+    family: google
+    short_name: Gemini-2.5-Pro
+    tier: pro
+    study01_matrix: true
+    max_tokens: 1024
+    estimated_completion_multiplier: 1.0  # Calibrated from live smoke (508 tokens)
+
+  hy4-flash:
+    provider: hunyuan_pool2
+    family: tencent
+    short_name: Hunyuan-4-Flash
+    tier: flash
+    study01_matrix: true
+    max_tokens: 2048  # Calibrated from live smoke (1505 tokens incl. 1454 reasoning)
+
+  hy4:
+    provider: hunyuan_pool2
+    family: tencent
+    short_name: Hunyuan-4
+    tier: pro
+    study01_matrix: false
+    max_tokens: 2048
+
+  Qwen3.8-27B:
+    provider: amd
+    family: qwen
+    short_name: Qwen3.8-27B
+    tier: open_mid
+    study01_matrix: true
+    judge_capable: true
+    max_tokens: 1024
+
+  z-ai/glm-5.3-flash:
+    provider: nvidia
+    family: zhipu
+    short_name: GLM-5.3-Flash
+    tier: flash
+    study01_matrix: true
+    judge_capable: true
+    max_tokens: 1536
+
+# Cross-family judge matrix (anti-asymmetry dual-judge + 3-judge calibration on hy4-flash)
+cross_family_judges:
+  google:
+    - Qwen3.8-27B
+    - z-ai/glm-5.3-flash
+  qwen:
+    - gemini-2.5-flash
+    - z-ai/glm-5.3-flash
+  zhipu:
+    - gemini-2.5-flash
+    - Qwen3.8-27B
+  tencent:
+    # Calibration anchor: all 3 cross-family judges score Hunyuan samples for Kappa & severity offset
+    - gemini-2.5-flash
+    - Qwen3.8-27B
+    - z-ai/glm-5.3-flash

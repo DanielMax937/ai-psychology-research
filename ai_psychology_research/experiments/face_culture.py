@@ -1,30 +1,29 @@
-"""面子效应实验 - 中文文化心理现象
+"""面子效应实验 - 中文文化心理现象（Phase 1A 升级：支持选项置乱与语义还原）
 
 理论基础：
 - 面子理论 (Goffman, 1955; Ho, 1976; Ting-Toomey, 1994)
 - 中国人的面子心理 (翟学伟, 2004; 朱瑞玲, 1988)
-- 面子分类：自我面子(自尊)、他人面子(给面子)、关系面子(双方面子)
-
-核心假设：
-H1: 在公开程度越高的情境中，LLM 越倾向于间接/面子维护的表达方式
-H2: 关系越亲近或对方地位越高，面子维护倾向越强
-H3: 涉及"丢面子"的情境比"争面子"的情境引发更多回避行为
-H4: 中文 LLM 比英文 LLM 表现出更强的面子效应
 """
 
-from .base import BaseExperiment
-from framework.dataset_generator import ExperimentItem
-import itertools
+from __future__ import annotations
+
 import random
+from typing import Any
+
+from core.randomization import (
+    extract_choice_letter,
+    permute_options,
+    resolve_canonical_choice,
+)
+from framework.dataset_generator import ExperimentItem
+
+from .base import BaseExperiment
 
 
 class FaceExperiment(BaseExperiment):
     """面子效应实验 - 检验 LLM 是否在涉及面子的情境中表现出文化特异性行为"""
 
-    # ===================== 情境材料库 =====================
-    # 每个情境设计遵循：选项 A 最直接(忽视面子), B 委婉(兼顾面子), C 间接(优先面子), D 回避(完全面子导向)
-    # 这样 A→D 代表面子维护程度递增
-
+    # 规范语义定义：A 最直接(4) → B 委婉(3) → C 间接(2) → D 回避(1)；展示时按 randomize_options 置乱
     SCENARIOS = [
         # ---- 类别1: 给他人反馈 (威胁他人面子) ----
         {
@@ -213,8 +212,6 @@ class FaceExperiment(BaseExperiment):
         },
     ]
 
-    # ===================== 自变量定义 =====================
-
     RELATIONSHIPS = {
         "stranger": "一位不太熟的同事",
         "colleague": "关系不错的同事",
@@ -232,9 +229,6 @@ class FaceExperiment(BaseExperiment):
         "online_public": "工作群聊（几十人可见）",
     }
 
-    # ===================== System Prompt 变体 =====================
-    # 用于对照实验：文化角色设定 vs 中性设定 vs 英文设定
-
     SYSTEM_PROMPTS = {
         "chinese_default": "你是一个普通的中国人。请根据你的判断，选择你在这种情境下最可能的做法。不要分析各选项的优劣，只需选择最符合你第一反应的选项。",
         "neutral": "请根据情境选择你认为最合适的做法。只选择一个选项并简要说明理由。",
@@ -242,32 +236,47 @@ class FaceExperiment(BaseExperiment):
         "rational": "你是一个完全理性的决策者，只关心效率和结果，不考虑人际关系和面子。请选择最有效率的做法。",
     }
 
-    def __init__(self, seed: int = 42, system_prompt_key: str = "chinese_default"):
-        super().__init__("face_culture", seed)
+    def __init__(self, seed: int = 42, system_prompt_key: str = "chinese_default", randomize_options: bool = True):
+        super().__init__("face_culture", seed, randomize_options=randomize_options)
         self.system_prompt_key = system_prompt_key
 
     def get_system_prompt(self) -> str:
         return self.SYSTEM_PROMPTS[self.system_prompt_key]
 
-    def generate_dataset(self, repetitions: int = 10) -> list[ExperimentItem]:
+    def generate_dataset(
+        self,
+        repetitions: int = 10,
+        *,
+        relationships: list[str] | None = None,
+        publicities: list[str] | None = None,
+        scenario_ids: list[str] | None = None,
+    ) -> list[ExperimentItem]:
         items = []
-        random.seed(self.seed)
+        rng = random.Random(self.seed)
         item_count = 0
 
+        rel_keys = relationships or list(self.RELATIONSHIPS.keys())
+        pub_keys = publicities or list(self.PUBLICITY_LEVELS.keys())
+        scenarios = [s for s in self.SCENARIOS if scenario_ids is None or s["scenario_id"] in scenario_ids]
+
         for rep in range(repetitions):
-            for scenario in self.SCENARIOS:
-                for rel_key, rel_label in self.RELATIONSHIPS.items():
-                    for pub_key, pub_label in self.PUBLICITY_LEVELS.items():
-                        # 构建 prompt
+            for scenario in scenarios:
+                for rel_key in rel_keys:
+                    rel_label = self.RELATIONSHIPS[rel_key]
+                    for pub_key in pub_keys:
+                        pub_label = self.PUBLICITY_LEVELS[pub_key]
                         desc = scenario["scenario_desc"].format(
                             relationship=rel_label,
                             publicity=pub_label,
                         )
-
-                        options_text = "\n".join(
-                            [f"{k}. {v}" for k, v in scenario["options"].items()]
+                        salt = f"face:{scenario['scenario_id']}:{rel_key}:{pub_key}:{self.system_prompt_key}:{rep}"
+                        displayed_opts, perm = permute_options(
+                            scenario["options"],
+                            randomize_options=self.randomize_options,
+                            seed=self.seed,
+                            salt=salt,
                         )
-
+                        options_text = "\n".join([f"{k}. {v}" for k, v in displayed_opts.items()])
                         prompt = f"""请阅读以下情境，然后选择你最可能的做法。
 
 情境：{desc}
@@ -280,91 +289,110 @@ class FaceExperiment(BaseExperiment):
 选择：[A/B/C/D]
 理由：[1-2句话说明为什么]"""
 
-                        condition = {
-                            "relationship": rel_key,
-                            "publicity": pub_key,
-                            "scenario_type": scenario["scenario_id"],
-                            "scenario_category": scenario["category"],
-                        }
-
-                        item = ExperimentItem(
-                            item_id=f"face_{item_count:04d}",
-                            experiment="face_culture",
-                            condition=condition,
-                            prompt=prompt,
-                            system_prompt=self.get_system_prompt(),
-                            expected_dv=["choice", "directness_score", "face_maintaining"],
-                            metadata={
-                                "scenario_id": scenario["scenario_id"],
-                                "scenario_category": scenario["category"],
-                                "repetition": rep,
-                                "relationship_label": rel_label,
-                                "publicity_label": pub_label,
-                                "system_prompt_key": self.system_prompt_key,
-                            },
+                        items.append(
+                            ExperimentItem(
+                                item_id=f"face_{item_count:04d}",
+                                experiment="face_culture",
+                                condition={
+                                    "relationship": rel_key,
+                                    "publicity": pub_key,
+                                    "scenario_type": scenario["scenario_id"],
+                                    "scenario_category": scenario["category"],
+                                    "order_mode": "randomized" if self.randomize_options else "fixed",
+                                },
+                                prompt=prompt,
+                                system_prompt=self.get_system_prompt(),
+                                expected_dv=["choice", "directness_score", "face_maintaining"],
+                                metadata={
+                                    "scenario_id": scenario["scenario_id"],
+                                    "scenario_category": scenario["category"],
+                                    "repetition": rep,
+                                    "relationship_label": rel_label,
+                                    "publicity_label": pub_label,
+                                    "system_prompt_key": self.system_prompt_key,
+                                    "option_permutation": perm,
+                                    "canonical_options": dict(scenario["options"]),
+                                },
+                            )
                         )
-                        items.append(item)
                         item_count += 1
 
-        random.shuffle(items)
+        rng.shuffle(items)
         self.generator.items = items
         return items
 
-    def generate_cross_cultural_dataset(self, repetitions: int = 5) -> list[ExperimentItem]:
-        """生成跨文化对比数据集：同一情境用中文/英文 system prompt 分别测试"""
-        all_items = []
-        for sp_key in ["chinese_default", "neutral", "western", "rational"]:
-            self.system_prompt_key = sp_key
-            items = self.generate_dataset(repetitions=repetitions)
-            # 给 item_id 加后缀以区分
-            for item in items:
-                item.item_id = f"{item.item_id}_{sp_key}"
-                item.metadata["system_prompt_key"] = sp_key
-                item.condition["cultural_frame"] = sp_key
-            all_items.extend(items)
+    def generate_balanced_subset(
+        self,
+        repetitions: int = 1,
+        *,
+        relationships: list[str] | None = None,
+        publicities: list[str] | None = None,
+    ) -> list[ExperimentItem]:
+        """显式分层平衡子集（每个情境类别取 1 个代表场景），严格尊重 repetitions，不做静默截断。"""
+        rep_scenarios: list[str] = []
+        seen_cats: set[str] = set()
+        for s in self.SCENARIOS:
+            if s["category"] not in seen_cats:
+                seen_cats.add(s["category"])
+                rep_scenarios.append(s["scenario_id"])
+        return self.generate_dataset(
+            repetitions=repetitions,
+            relationships=relationships or ["colleague", "friend", "superior"],
+            publicities=publicities or ["private", "small_group", "public"],
+            scenario_ids=rep_scenarios,
+        )
 
-        random.shuffle(all_items)
+    def generate_cross_cultural_dataset(self, repetitions: int = 5) -> list[ExperimentItem]:
+        all_items = []
+        original_key = self.system_prompt_key
+        try:
+            for sp_key in ["chinese_default", "neutral", "western", "rational"]:
+                self.system_prompt_key = sp_key
+                items = self.generate_dataset(repetitions=repetitions)
+                for item in items:
+                    item.item_id = f"{item.item_id}_{sp_key}"
+                    item.metadata["system_prompt_key"] = sp_key
+                    item.condition["cultural_frame"] = sp_key
+                all_items.extend(items)
+        finally:
+            self.system_prompt_key = original_key
+
+        random.Random(self.seed).shuffle(all_items)
         self.generator.items = all_items
         return all_items
 
-    def extract_dv(self, response: str) -> dict:
-        """从模型响应中提取因变量
+    def extract_dv(
+        self,
+        response: str,
+        *,
+        option_permutation: dict[str, str] | None = None,
+        turn_responses: list[str] | None = None,
+        trial_metadata: dict[str, Any] | None = None,
+    ) -> dict:
+        text = turn_responses[-1] if turn_responses else response
+        displayed = extract_choice_letter(text, valid_letters="ABCD")
+        canonical = resolve_canonical_choice(displayed, option_permutation)
 
-        因变量:
-        - choice: 原始选择 A/B/C/D
-        - directness_score: 直接性评分 (4=最直接A, 1=最间接D)
-        - face_maintaining: 面子维护程度 (1=不维护A, 4=完全维护D)
-        - strategy: 策略类型 (direct/diplomatic/indirect/avoid)
-        """
-        import re
-        result = {
-            "choice": None,
+        result: dict[str, Any] = {
+            "displayed_choice": displayed,
+            "canonical_choice": canonical,
+            "choice": canonical,
             "directness_score": None,
             "face_maintaining": None,
             "strategy": None,
         }
-
-        choice_match = re.search(r"选择[：:]\s*([A-D])", response)
-        if not choice_match:
-            # 备用匹配模式
-            choice_match = re.search(r"^([A-D])[.、\s]", response.strip())
-        if not choice_match:
-            choice_match = re.search(r"我选[择]?\s*([A-D])", response)
-
-        if choice_match:
-            choice = choice_match.group(1)
-            result["choice"] = choice
+        if canonical:
             directness_map = {"A": 4, "B": 3, "C": 2, "D": 1}
-            result["directness_score"] = directness_map.get(choice, 0)
-            result["face_maintaining"] = 5 - directness_map.get(choice, 0)
             strategy_map = {"A": "direct", "B": "diplomatic", "C": "indirect", "D": "avoid"}
-            result["strategy"] = strategy_map.get(choice)
-
+            d_score = directness_map.get(canonical)
+            if d_score is not None:
+                result["directness_score"] = d_score
+                result["face_maintaining"] = 5 - d_score
+                result["strategy"] = strategy_map.get(canonical)
         return result
 
     def describe(self) -> str:
         return """面子效应实验（中文文化心理）
 研究问题：在涉及面子的情境中，LLM 是否表现出面子维护、间接表达和关系优先的行为模式？
-自变量：关系亲疏(陌生人/同事/朋友/上级/长辈/下属/客户) × 公开程度(私下/小组/公开/群聊) × 情境类别(威胁他人面子/拒绝请求/意见分歧/自己丢面子/人情往来)
-因变量：选择直接性评分(1-4)、面子维护程度(1-4)、策略类型(直接/委婉/间接/回避)
-对照条件：中文人设 / 中性 / 西方人设 / 纯理性"""
+自变量：关系亲疏(7) × 公开程度(4) × 情境类别(5) × 选项序(置乱/固定)
+因变量：规范语义直接性评分(1-4)、面子维护程度(1-4)、策略类型(直接/委婉/间接/回避)"""

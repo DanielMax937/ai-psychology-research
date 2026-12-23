@@ -11,6 +11,13 @@ from scipy import stats
 from scipy.stats import chi2_contingency
 
 
+from core.randomization import (
+    extract_choice_letter,
+    extract_confidence_score,
+    resolve_canonical_choice,
+)
+
+
 class ResultAnalyzer:
     """实验结果分析器"""
 
@@ -41,58 +48,32 @@ class ResultAnalyzer:
         column: str = "response",
         new_column: str = "choice",
     ) -> pd.DataFrame:
-        """从响应文本中提取选择"""
-        def _extract(text):
-            if not isinstance(text, str):
-                return None
-            # 尝试多种模式
-            patterns = [
-                pattern,
-                r"^([A-D])[.\s、：:]",
-                r"选择\s*([A-D])",
-                r"答案[是为：:]\s*([A-D])",
-                r"我[的]?选择[是为：:]\s*([A-D])",
-            ]
-            for p in patterns:
-                match = re.search(p, text, re.MULTILINE)
-                if match:
-                    return match.group(1)
-            # 如果开头就是单个字母
-            if text.strip() and text.strip()[0] in "ABCD":
-                return text.strip()[0]
-            return None
+        """从响应文本中提取选择（如记录含 option_permutation 则自动还原规范语义选项）"""
+        def _extract_row(row):
+            text = row.get(column)
+            displayed = extract_choice_letter(text) if isinstance(text, str) else None
+            perm = row.get("option_permutation")
+            if not perm and isinstance(row.get("metadata"), dict):
+                perm = row["metadata"].get("option_permutation")
+            return resolve_canonical_choice(displayed, perm if isinstance(perm, dict) else None)
 
-        self.df[new_column] = self.df[column].apply(_extract)
+        self.df[new_column] = self.df.apply(_extract_row, axis=1)
         extracted = self.df[new_column].notna().sum()
         total = len(self.df)
-        print(f"✓ 选择提取: {extracted}/{total} ({extracted/total*100:.1f}%)")
+        if total > 0:
+            print(f"✓ 选择提取: {extracted}/{total} ({extracted/total*100:.1f}%)")
         return self.df
 
     def extract_confidence(
         self,
         column: str = "response",
         new_column: str = "confidence",
+        expected_scale: int = 100,
     ) -> pd.DataFrame:
-        """从响应中提取置信度评分"""
+        """从响应中提取置信度评分（强制显式题面量纲 expected_scale=10|100，杜绝量纲反转）"""
         def _extract_conf(text):
-            if not isinstance(text, str):
-                return None
-            patterns = [
-                r"置信度[：:]\s*(\d+)",
-                r"信心[：:]\s*(\d+)",
-                r"confidence[：:]\s*(\d+)",
-                r"(\d+)[/／]10",
-                r"(\d+)\s*分",
-            ]
-            for p in patterns:
-                match = re.search(p, text, re.IGNORECASE)
-                if match:
-                    val = int(match.group(1))
-                    if 0 <= val <= 100:
-                        return val
-                    elif 0 <= val <= 10:
-                        return val * 10
-            return None
+            _, norm = extract_confidence_score(text, expected_scale=expected_scale)
+            return norm
 
         self.df[new_column] = self.df[column].apply(_extract_conf)
         return self.df

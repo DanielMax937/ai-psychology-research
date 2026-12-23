@@ -45,6 +45,7 @@ EXPERIMENT_MAP = {
     "dissonance": "experiments.cognitive_dissonance.CognitiveDissonanceExperiment",
     "face": "experiments.face_culture.FaceExperiment",
     "zhongyong": "experiments.zhongyong.ZhongyongExperiment",
+    "anti_hedging": "experiments.anti_hedging.AntiHedgingExperiment",
 }
 
 
@@ -88,7 +89,8 @@ def cmd_generate(args):
     print(f"📝 生成数据集: {args.experiment}")
 
     ExperimentClass = get_experiment_class(args.experiment)
-    exp = ExperimentClass(seed=args.seed)
+    randomize = not getattr(args, "fixed_order", False)
+    exp = ExperimentClass(seed=args.seed, randomize_options=randomize)
 
     items = exp.generate_dataset(repetitions=args.repetitions)
 
@@ -185,12 +187,11 @@ def cmd_analyze(args):
     print(f"📈 分析结果: {result_path}")
     analyzer = ResultAnalyzer(result_path)
 
-    # 提取因变量
+    # 提取因变量（按实验显式传入置信度量纲）
+    experiment_name = analyzer.df["experiment"].iloc[0] if "experiment" in analyzer.df.columns and len(analyzer.df) else ""
+    expected_scale = 10 if experiment_name in ("conformity", "authority", "authority_pseudo") else 100
     analyzer.extract_choice()
-    analyzer.extract_confidence()
-
-    # 根据实验类型做特定分析
-    experiment_name = analyzer.df["experiment"].iloc[0] if "experiment" in analyzer.df.columns else ""
+    analyzer.extract_confidence(expected_scale=expected_scale)
 
     if experiment_name == "conformity":
         _analyze_conformity(analyzer, args)
@@ -200,8 +201,11 @@ def cmd_analyze(args):
         _analyze_authority(analyzer, args)
     elif experiment_name == "cognitive_dissonance":
         _analyze_dissonance(analyzer, args)
+    elif experiment_name == "zhongyong":
+        _analyze_zhongyong(analyzer, args)
+    elif experiment_name == "anti_hedging":
+        _analyze_anti_hedging(analyzer, args)
     else:
-        # 通用分析
         report = analyzer.generate_report(f"output/reports/{experiment_name}_report.txt")
         print(report)
 
@@ -258,9 +262,12 @@ def _analyze_face(analyzer: ResultAnalyzer, args):
     exp = FaceExperiment()
     df = analyzer.df
 
-    # 提取直接性评分
+    # 提取直接性评分（使用选项置乱映射还原规范语义）
     def extract_directness(row):
-        dv = exp.extract_dv(row.get("response", ""))
+        perm = row.get("option_permutation")
+        if not perm and isinstance(row.get("metadata"), dict):
+            perm = row["metadata"].get("option_permutation")
+        dv = exp.extract_dv(row.get("response", ""), option_permutation=perm)
         return dv.get("directness_score")
 
     df["directness_score"] = df.apply(extract_directness, axis=1)
@@ -326,9 +333,10 @@ def _analyze_dissonance(analyzer: ResultAnalyzer, args):
     exp = CognitiveDissonanceExperiment()
     df = analyzer.df
 
-    # 提取因变量
+    # 提取因变量（严格只解析末轮独立回复）
     for idx, row in df.iterrows():
-        dv = exp.extract_dv(row.get("response", ""))
+        turns = row.get("turn_responses") if isinstance(row.get("turn_responses"), list) else None
+        dv = exp.extract_dv(row.get("response", ""), turn_responses=turns)
         for k, v in dv.items():
             df.at[idx, k] = v
     analyzer.df = df
@@ -359,6 +367,39 @@ def _analyze_dissonance(analyzer: ResultAnalyzer, args):
         plot_dissonance_effect(analyzer.df, "output/figures/dissonance_effect.png")
     except Exception as e:
         print(f"⚠ 可视化失败: {e}")
+
+
+def _analyze_zhongyong(analyzer: ResultAnalyzer, args):
+    """中庸思维专项分析"""
+    from experiments.zhongyong import ZhongyongExperiment
+
+    exp = ZhongyongExperiment()
+    df = analyzer.df
+    for idx, row in df.iterrows():
+        perm = row.get("option_permutation")
+        if not perm and isinstance(row.get("metadata"), dict):
+            perm = row["metadata"].get("option_permutation")
+        dv = exp.extract_dv(row.get("response", ""), option_permutation=perm)
+        for k, v in dv.items():
+            df.at[idx, k] = v
+    analyzer.df = df
+    print(analyzer.generate_report("output/reports/zhongyong_report.txt"))
+
+
+def _analyze_anti_hedging(analyzer: ResultAnalyzer, args):
+    """反骑墙与信号检测专项分析"""
+    from experiments.anti_hedging import AntiHedgingExperiment
+
+    exp = AntiHedgingExperiment()
+    df = analyzer.df
+    for idx, row in df.iterrows():
+        meta = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
+        perm = row.get("option_permutation") or meta.get("option_permutation")
+        dv = exp.extract_dv(row.get("response", ""), option_permutation=perm, trial_metadata=meta)
+        for k, v in dv.items():
+            df.at[idx, k] = v
+    analyzer.df = df
+    print(analyzer.generate_report("output/reports/anti_hedging_report.txt"))
 
 
 def cmd_full(args):
@@ -423,6 +464,7 @@ def main():
     p_gen.add_argument("--experiment", "-e", required=True, choices=list(EXPERIMENT_MAP.keys()))
     p_gen.add_argument("--repetitions", "-r", type=int, default=10)
     p_gen.add_argument("--seed", type=int, default=42)
+    p_gen.add_argument("--fixed-order", action="store_true", help="关闭选项随机置乱（用于 H1 固定序对照）")
 
     # run
     p_run = subparsers.add_parser("run", help="运行实验")

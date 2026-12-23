@@ -68,10 +68,12 @@ class ExperimentRunner:
                 for item in items:
                     is_multi_turn = item.metadata.get("is_multi_turn", False)
 
+                    turn_responses = []
                     if is_multi_turn:
-                        response = self._run_multi_turn(client, item)
+                        response, turn_responses = self._run_multi_turn(client, item)
                     else:
                         response = client.call(item.prompt, item.system_prompt)
+                        turn_responses = [response.response]
 
                     result = {
                         "item_id": item.item_id,
@@ -80,7 +82,9 @@ class ExperimentRunner:
                         "condition": item.condition,
                         "prompt": item.prompt,
                         "system_prompt": item.system_prompt,
-                        "response": response.response,
+                        "response": turn_responses[-1] if turn_responses else response.response,
+                        "turn_responses": turn_responses,
+                        "option_permutation": item.metadata.get("option_permutation", {}),
                         "timestamp": response.timestamp,
                         "temperature": response.temperature,
                         "latency_ms": response.latency_ms,
@@ -100,23 +104,20 @@ class ExperimentRunner:
         print(f"✓ 实验完成! 共 {len(results)} 条结果已保存至 {result_path}")
         return result_path
 
-    def _run_multi_turn(self, client: ModelClient, item: ExperimentItem) -> ModelResponse:
-        """执行多轮对话实验"""
+    def _run_multi_turn(self, client: ModelClient, item: ExperimentItem) -> tuple[ModelResponse, list[str]]:
+        """执行多轮对话实验，按轮独立保留回复以避免正则串轮污染"""
         turns = item.prompt.split("\n===TURN_SEPARATOR===\n")
         messages = []
+        turn_responses = []
         last_response = None
 
         for turn_content in turns:
             messages.append({"role": "user", "content": turn_content})
             last_response = client.call_multi_turn(messages, item.system_prompt)
             messages.append({"role": "assistant", "content": last_response.response})
+            turn_responses.append(last_response.response)
 
-        # 返回最终响应, 但在 response 中包含完整对话
-        full_conversation = []
-        for i, msg in enumerate(messages):
-            full_conversation.append(f"[{msg['role'].upper()}] {msg['content']}")
-        last_response.response = "\n---\n".join(full_conversation)
-        return last_response
+        return last_response, turn_responses
 
     @staticmethod
     def load_dataset(path: str) -> list[ExperimentItem]:
