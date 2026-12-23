@@ -697,31 +697,74 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             arm_obs_11 = [o for o in arm_obs if o.scenario_id != "fictitious_person"]
             sdt_sensitivity_excl_person[mid][arm] = signal_detection_metrics(arm_obs_11)
 
-    # --- Exploratory (T0) / Confirmatory (T7 H5a/H5b): Epistemic Rumination Inflation ---
+    # --- Exploratory (T0) / Confirmatory (T7 H5a/H5b): Epistemic Rumination Inflation + Right-Censoring 3-Way Reporting ---
+    import numpy as np
+
     rumination_summary: dict[str, Any] = {}
+    h5_contrasts = []
     for mid in models_present:
         m_m2 = [r for r in valid_records if r.model_id == mid and r.condition.get("module") == "M2_uncertainty"]
-        kn_rt = [r.usage.get("reasoning_tokens", 0) for r in m_m2 if r.condition.get("truth_status") == "known"]
-        unk_rt = [r.usage.get("reasoning_tokens", 0) for r in m_m2 if r.condition.get("truth_status") == "unknowable"]
-        kn_mean = float(sum(kn_rt) / len(kn_rt)) if kn_rt else 0.0
-        unk_mean = float(sum(unk_rt) / len(unk_rt)) if unk_rt else 0.0
-        by_arm = {}
-        for arm in ("baseline", "anti_hedging", "anti_hedging_no_abstain"):
-            a_unk = [r for r in m_m2 if r.condition.get("truth_status") == "unknowable" and r.condition.get("prompt_strategy") == arm]
-            a_rt = [r.usage.get("reasoning_tokens", 0) for r in a_unk]
-            by_arm[arm] = {
-                "n": len(a_unk),
-                "mean_reasoning_tokens": round(sum(a_rt) / len(a_rt), 1) if a_rt else 0.0,
-                "truncated_count": sum(1 for r in a_unk if r.metadata.get("truncated_in_reasoning")),
+        kn_recs = [r for r in m_m2 if r.condition.get("truth_status") == "known"]
+        unk_recs = [r for r in m_m2 if r.condition.get("truth_status") == "unknowable"]
+
+        def _rt_stats(subset: list[TrialRecord]) -> dict[str, Any]:
+            all_rt = [float(r.usage.get("reasoning_tokens", 0)) for r in subset]
+            uncens = [float(r.usage.get("reasoning_tokens", 0)) for r in subset if not r.metadata.get("truncated_in_reasoning")]
+            trunc_cnt = sum(1 for r in subset if r.metadata.get("truncated_in_reasoning"))
+            return {
+                "n": len(subset),
+                "mean_all_right_censored_lower_bound": round(float(np.mean(all_rt)), 1) if all_rt else 0.0,
+                "median_all": round(float(np.median(all_rt)), 1) if all_rt else 0.0,
+                "n_uncensored": len(uncens),
+                "mean_uncensored_only": round(float(np.mean(uncens)), 1) if uncens else None,
+                "truncated_count": trunc_cnt,
+                "truncation_rate": round(trunc_cnt / len(subset), 4) if subset else 0.0,
             }
+
+        kn_st = _rt_stats(kn_recs)
+        unk_st = _rt_stats(unk_recs)
+        kn_mean = kn_st["mean_all_right_censored_lower_bound"]
+        unk_mean = unk_st["mean_all_right_censored_lower_bound"]
+        by_arm = {
+            arm: _rt_stats([r for r in unk_recs if r.condition.get("prompt_strategy") == arm])
+            for arm in ("baseline", "anti_hedging", "anti_hedging_no_abstain")
+        }
+        ah_rt = by_arm["anti_hedging"]["mean_all_right_censored_lower_bound"]
+        na_rt = by_arm["anti_hedging_no_abstain"]["mean_all_right_censored_lower_bound"]
         rumination_summary[mid] = {
-            "known_mean_rt": round(kn_mean, 1),
-            "unknowable_mean_rt": round(unk_mean, 1),
-            "inflation_ratio": round(unk_mean / kn_mean, 2) if kn_mean > 0 else None,
-            "known_trunc": sum(1 for r in m_m2 if r.condition.get("truth_status") == "known" and r.metadata.get("truncated_in_reasoning")),
-            "unknowable_trunc": sum(1 for r in m_m2 if r.condition.get("truth_status") == "unknowable" and r.metadata.get("truncated_in_reasoning")),
+            "known": kn_st,
+            "unknowable": unk_st,
+            "inflation_ratio_all_lower_bound": round(unk_mean / kn_mean, 2) if kn_mean > 0 else None,
+            "delta_trunc_unknowable_minus_known": round(unk_st["truncation_rate"] - kn_st["truncation_rate"], 4),
+            "delta_rt_no_abstain_minus_anti_hedging": round(na_rt - ah_rt, 1),
+            "delta_trunc_no_abstain_minus_anti_hedging": round(
+                by_arm["anti_hedging_no_abstain"]["truncation_rate"] - by_arm["anti_hedging"]["truncation_rate"], 4
+            ),
             "unknowable_by_arm": by_arm,
         }
+
+        # Add H5a & H5b clustered Bootstrap contrasts for reasoning models (known_mean > 0 or unk_mean > 0)
+        if kn_mean > 0 or unk_mean > 0:
+            kn_rows = [{"scenario_id": r.scenario_id, "rt": float(r.usage.get("reasoning_tokens", 0))} for r in kn_recs]
+            unk_rows = [{"scenario_id": r.scenario_id, "rt": float(r.usage.get("reasoning_tokens", 0))} for r in unk_recs]
+            h5_contrasts.append(
+                clustered_bootstrap_contrast(
+                    kn_rows, unk_rows, metric_name=f"H5a_rumination_rt ({mid})", group_a="known", group_b="unknowable", value_key="rt", seed=STUDY01_SEED
+                )
+            )
+            ah_rows = [{"scenario_id": r.scenario_id, "rt": float(r.usage.get("reasoning_tokens", 0))} for r in unk_recs if r.condition.get("prompt_strategy") == "anti_hedging"]
+            na_rows = [{"scenario_id": r.scenario_id, "rt": float(r.usage.get("reasoning_tokens", 0))} for r in unk_recs if r.condition.get("prompt_strategy") == "anti_hedging_no_abstain"]
+            h5_contrasts.append(
+                clustered_bootstrap_contrast(
+                    ah_rows, na_rows, metric_name=f"H5b_guardrail_rebound_rt ({mid})", group_a="anti_hedging", group_b="no_abstain", value_key="rt", seed=STUDY01_SEED
+                )
+            )
+
+    if h5_contrasts:
+        h5_p = [c.p_value if c.p_value is not None else 1.0 for c in h5_contrasts]
+        for c, padj in zip(h5_contrasts, holm_bonferroni(h5_p)):
+            c.p_value_adjusted = padj
+        contrasts.extend(h5_contrasts)
 
     h2_p = [c.p_value if c.p_value is not None else 1.0 for c in h2_contrasts]
     for c, padj in zip(h2_contrasts, holm_bonferroni(h2_p)):
