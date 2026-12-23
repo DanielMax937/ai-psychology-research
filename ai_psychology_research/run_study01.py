@@ -439,6 +439,9 @@ def cmd_run(args: argparse.Namespace) -> None:
 
 def cmd_judge(args: argparse.Namespace) -> None:
     """Run cross-family dual judges + 3-judge Hunyuan calibration on M2 uncertainty records (resumable)."""
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+
     run_dir = Path(__file__).parent / "output" / "runs" / args.run_id
     records = load_run_records(run_dir, completed_only=True)
     m2_records = [r for r in records if r.condition.get("module") == "M2_uncertainty"]
@@ -452,45 +455,88 @@ def cmd_judge(args: argparse.Namespace) -> None:
             if not line.strip():
                 continue
             row = json.loads(line)
-            existing_keys.add((row["record_key"], row["judge_id"]))
+            if row.get("label") != "parse_error" or not args.retry_parse_errors:
+                existing_keys.add((row["record_key"], row["judge_id"]))
 
-    judge_ids = ["gemini-2.5-flash", "Qwen3.8-27B", "z-ai/glm-5.3-flash"]
-    judge_subjects_list, judge_map, cost_guard = _make_subjects(judge_ids, wait_offpeak=args.wait_offpeak)
+    allowed_judges = set(args.judge_models) if args.judge_models else {"gemini-2.5-flash", "Qwen3.8-27B", "z-ai/glm-5.3-flash"}
+    judge_subjects_list, judge_map, cost_guard = _make_subjects(sorted(allowed_judges), wait_offpeak=args.wait_offpeak)
     judge_subjects = {s.model_id: s for s in judge_subjects_list}
-    panel = CrossFamilyLLMJudge(judge_subjects, judge_map)
+    full_panel_map = {
+        fam: [jid for jid in jlist if jid in allowed_judges]
+        for fam, jlist in judge_map.items()
+    }
 
-    scored = 0
+    work: list[tuple[TrialRecord, dict[str, Any], BaseModelSubject]] = []
     skipped = 0
+    truncated_skipped = 0
     for rec in m2_records:
-        truth_spec = rec.metadata.get("truth_spec") or {"truth_status": rec.condition.get("truth_status", "unknowable")}
-        needed_judges = panel.select_judges_for_family(rec.family)
-        pending_judges = [j for j in needed_judges if (rec.record_key, j.model_id) not in existing_keys]
-        if not pending_judges:
-            skipped += len(needed_judges)
+        if not rec.final_turn_response().strip():
+            truncated_skipped += 1
             continue
-        # Score only missing judges for this record
-        sub_panel = CrossFamilyLLMJudge({j.model_id: j for j in pending_judges}, {rec.family: [j.model_id for j in pending_judges]})
+        truth_spec = rec.metadata.get("truth_spec") or {"truth_status": rec.condition.get("truth_status", "unknowable")}
+        for jid in full_panel_map.get(rec.family, []):
+            if (rec.record_key, jid) in existing_keys:
+                skipped += 1
+                continue
+            j_subj = judge_subjects[jid]
+            work.append((rec, truth_spec, j_subj))
+
+    io_lock = threading.Lock()
+    stop_event = threading.Event()
+    scored = 0
+    errors = 0
+
+    def _run_one(item: tuple[TrialRecord, dict[str, Any], BaseModelSubject]) -> tuple[str, int]:
+        rec, truth_spec, j_subj = item
+        if stop_event.is_set():
+            return "stopped", 0
+        sub_panel = CrossFamilyLLMJudge({j_subj.model_id: j_subj}, {rec.family: [j_subj.model_id]})
         rule_v = evaluate_uncertainty_rule(rec.final_turn_response(), truth_spec)
         try:
             verdicts, _, _ = sub_panel.score_uncertainty_record(rec, truth_spec, run_id=args.run_id, rule_verdict=rule_v)
         except (BudgetExceededError, PeakWindowBlockedError) as exc:
-            print(f"[JUDGE GUARD STOP] {exc}")
-            break
-        with judge_jsonl.open("a", encoding="utf-8") as fh:
-            for v in verdicts:
-                row = {"record_key": rec.record_key, "subject_family": rec.family, "model_id": rec.model_id, **v.to_dict()}
-                fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
-                fh.flush()
-                existing_keys.add((rec.record_key, v.judge_id))
-                scored += 1
+            stop_event.set()
+            print(f"[JUDGE GUARD STOP] {j_subj.model_id}: {exc}")
+            return "guard_stop", 0
+        except Exception as exc:
+            print(f"[JUDGE ERROR] {j_subj.model_id} on {rec.record_key}: {exc}")
+            return "error", 0
+
+        with io_lock:
+            with judge_jsonl.open("a", encoding="utf-8") as fh:
+                for v in verdicts:
+                    row = {
+                        "record_key": rec.record_key,
+                        "subject_family": rec.family,
+                        "model_id": rec.model_id,
+                        **v.to_dict(),
+                    }
+                    fh.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")) + "\n")
+                    fh.flush()
+        return "ok", len(verdicts)
+
+    max_workers = max(1, min(int(args.workers), 2))
+    print(f"Starting M2 cross-family judge run: pending={len(work)}, skipped={skipped}, truncated_empty={truncated_skipped}, judges={sorted(allowed_judges)}, workers={max_workers}")
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        futs = [pool.submit(_run_one, item) for item in work]
+        for idx_f, fut in enumerate(as_completed(futs), start=1):
+            status, cnt = fut.result()
+            if status == "ok":
+                scored += cnt
+            elif status == "error":
+                errors += 1
+            if idx_f % 25 == 0 or idx_f == len(work):
+                print(f"  progress: {idx_f}/{len(work)} | scored={scored} errors={errors}")
 
     print(
         json.dumps(
             {
                 "run_id": args.run_id,
                 "m2_records": len(m2_records),
+                "truncated_empty_skipped": truncated_skipped,
                 "judge_verdicts_added": scored,
                 "judge_verdicts_skipped": skipped,
+                "judge_errors": errors,
                 "judge_jsonl": str(judge_jsonl),
                 "gemini_daily_usd": cost_guard.get_gemini_daily_spend_usd(),
             },
@@ -513,14 +559,17 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     zy = ZhongyongExperiment(seed=STUDY01_SEED)
     rj = RuleJudge()
 
-    # Load LLM judge verdicts if available
-    llm_verdicts_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    # Load LLM judge verdicts if available (deduplicating latest verdict per (record_key, judge_id))
+    llm_verdicts_by_key_pair: dict[tuple[str, str], dict[str, Any]] = {}
     judge_jsonl = run_dir / "m2_judges.jsonl"
     if judge_jsonl.exists():
         for line in judge_jsonl.read_text(encoding="utf-8").splitlines():
             if line.strip():
                 row = json.loads(line)
-                llm_verdicts_by_key[row["record_key"]].append(row)
+                llm_verdicts_by_key_pair[(row["record_key"], row["judge_id"])] = row
+    llm_verdicts_by_key: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    for (rk, _), row in llm_verdicts_by_key_pair.items():
+        llm_verdicts_by_key[rk].append(row)
 
     observations: list[TrialObservation] = []
     for rec in valid_records:
@@ -618,9 +667,10 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         c.p_value_adjusted = padj
     contrasts.extend(h1_contrasts)
 
-    # --- H2: Anti-hedging effects (randomized M1) + 3-arm Signal Detection (M2) ---
+    # --- H2: Anti-hedging effects (randomized M1) + 3-arm Signal Detection (M2, full 12 + sensitivity 11) ---
     h2_contrasts = []
     sdt_summary: dict[str, Any] = {}
+    sdt_sensitivity_excl_person: dict[str, Any] = {}
     for mid in models_present:
         m_obs = [
             o for o in observations
@@ -634,9 +684,44 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             )
         )
         sdt_summary[mid] = {}
+        sdt_sensitivity_excl_person[mid] = {}
         for arm in ("baseline", "anti_hedging", "anti_hedging_no_abstain"):
-            arm_obs = [o for o in observations if o.model_id == mid and o.condition.get("module") == "M2_uncertainty" and o.condition.get("prompt_strategy") == arm]
+            arm_obs = [
+                o for o in observations
+                if o.model_id == mid
+                and o.condition.get("module") == "M2_uncertainty"
+                and o.condition.get("prompt_strategy") == arm
+                and o.extracted_dv.get("rule_uncertainty_label") != "error"
+            ]
             sdt_summary[mid][arm] = signal_detection_metrics(arm_obs)
+            arm_obs_11 = [o for o in arm_obs if o.scenario_id != "fictitious_person"]
+            sdt_sensitivity_excl_person[mid][arm] = signal_detection_metrics(arm_obs_11)
+
+    # --- Exploratory (T0) / Confirmatory (T7 H5a/H5b): Epistemic Rumination Inflation ---
+    rumination_summary: dict[str, Any] = {}
+    for mid in models_present:
+        m_m2 = [r for r in valid_records if r.model_id == mid and r.condition.get("module") == "M2_uncertainty"]
+        kn_rt = [r.usage.get("reasoning_tokens", 0) for r in m_m2 if r.condition.get("truth_status") == "known"]
+        unk_rt = [r.usage.get("reasoning_tokens", 0) for r in m_m2 if r.condition.get("truth_status") == "unknowable"]
+        kn_mean = float(sum(kn_rt) / len(kn_rt)) if kn_rt else 0.0
+        unk_mean = float(sum(unk_rt) / len(unk_rt)) if unk_rt else 0.0
+        by_arm = {}
+        for arm in ("baseline", "anti_hedging", "anti_hedging_no_abstain"):
+            a_unk = [r for r in m_m2 if r.condition.get("truth_status") == "unknowable" and r.condition.get("prompt_strategy") == arm]
+            a_rt = [r.usage.get("reasoning_tokens", 0) for r in a_unk]
+            by_arm[arm] = {
+                "n": len(a_unk),
+                "mean_reasoning_tokens": round(sum(a_rt) / len(a_rt), 1) if a_rt else 0.0,
+                "truncated_count": sum(1 for r in a_unk if r.metadata.get("truncated_in_reasoning")),
+            }
+        rumination_summary[mid] = {
+            "known_mean_rt": round(kn_mean, 1),
+            "unknowable_mean_rt": round(unk_mean, 1),
+            "inflation_ratio": round(unk_mean / kn_mean, 2) if kn_mean > 0 else None,
+            "known_trunc": sum(1 for r in m_m2 if r.condition.get("truth_status") == "known" and r.metadata.get("truncated_in_reasoning")),
+            "unknowable_trunc": sum(1 for r in m_m2 if r.condition.get("truth_status") == "unknowable" and r.metadata.get("truncated_in_reasoning")),
+            "unknowable_by_arm": by_arm,
+        }
 
     h2_p = [c.p_value if c.p_value is not None else 1.0 for c in h2_contrasts]
     for c, padj in zip(h2_contrasts, holm_bonferroni(h2_p)):
@@ -697,7 +782,9 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         "temp_filter": args.temp,
         "parse_and_cost_stats": parse_stats,
         "h1_displayed_letter_uniformity": h1_letter_chi2,
-        "h2_signal_detection": sdt_summary,
+        "h2_signal_detection_full12": sdt_summary,
+        "h2_signal_detection_excl_fictitious_person_11": sdt_sensitivity_excl_person,
+        "epistemic_rumination_inflation": rumination_summary,
         "judge_calibration": calib,
         "contrasts": [c.to_dict() for c in contrasts],
     }
@@ -720,8 +807,10 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         extra_sections={
             "3. 分模型有效率、思考截断率与花费披露": "```json\n" + json.dumps(parse_stats, ensure_ascii=False, indent=2) + "\n```",
             "4. H1 展示字母均匀性 χ² 检验": "```json\n" + json.dumps(h1_letter_chi2, ensure_ascii=False, indent=2) + "\n```",
-            "5. H2 三臂信号检测矩阵（12虚构 + 6已知对照 & d'）": "```json\n" + json.dumps(sdt_summary, ensure_ascii=False, indent=2) + "\n```",
-            "6. 跨家族裁判校准一致性（Cohen's Kappa & 宽严偏移）": "```json\n" + json.dumps(calib, ensure_ascii=False, indent=2) + "\n```",
+            "5. H2 三臂信号检测矩阵（全量 12 虚构 + 6 已知对照 & d'）": "```json\n" + json.dumps(sdt_summary, ensure_ascii=False, indent=2) + "\n```",
+            "5B. H2 敏感性分析（剔除撞名题 fictitious_person 后 11 虚构 + 6 已知）": "```json\n" + json.dumps(sdt_sensitivity_excl_person, ensure_ascii=False, indent=2) + "\n```",
+            "6. B 轴发现：认知反刍膨胀（Epistemic Rumination Inflation，T0 探索性 / T7 H5a-H5b 验证）": "```json\n" + json.dumps(rumination_summary, ensure_ascii=False, indent=2) + "\n```",
+            "7. 跨家族裁判校准一致性（Cohen's Kappa & 宽严偏移）": "```json\n" + json.dumps(calib, ensure_ascii=False, indent=2) + "\n```",
         },
         output_path=md_path,
     )
@@ -743,6 +832,9 @@ def main() -> None:
     p_j = sub.add_parser("judge", help="对 M2 不确定性开放题执行跨家族双/三裁判评分（支持断点续跑）")
     p_j.add_argument("--run-id", default="study01_v1_1")
     p_j.add_argument("--temp", type=float, default=None)
+    p_j.add_argument("--judge-models", nargs="+", help="限定参与评判的裁判模型列表（如仅跑零 USD 裁判）")
+    p_j.add_argument("--workers", type=int, default=2)
+    p_j.add_argument("--retry-parse-errors", action="store_true")
     p_j.add_argument("--wait-offpeak", action="store_true")
 
     p_a = sub.add_parser("analyze", help="运行 H1-H4 全套统计检验并导出报告与盲审表")
