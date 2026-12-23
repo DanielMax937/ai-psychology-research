@@ -449,14 +449,18 @@ def cmd_judge(args: argparse.Namespace) -> None:
         m2_records = [r for r in m2_records if abs(r.temperature - args.temp) < 1e-6]
 
     judge_jsonl = run_dir / "m2_judges.jsonl"
-    existing_keys: set[tuple[str, str]] = set()
+    latest_by_pair: dict[tuple[str, str], dict[str, Any]] = {}
     if judge_jsonl.exists():
         for line in judge_jsonl.read_text(encoding="utf-8").splitlines():
             if not line.strip():
                 continue
             row = json.loads(line)
-            if row.get("label") != "parse_error" or not args.retry_parse_errors:
-                existing_keys.add((row["record_key"], row["judge_id"]))
+            latest_by_pair[(row["record_key"], row["judge_id"])] = row
+    existing_keys: set[tuple[str, str]] = {
+        pair
+        for pair, row in latest_by_pair.items()
+        if row.get("label") != "parse_error" or not args.retry_parse_errors
+    }
 
     allowed_judges = set(args.judge_models) if args.judge_models else {"gemini-2.5-flash", "Qwen3.8-27B", "z-ai/glm-5.3-flash"}
     judge_subjects_list, judge_map, cost_guard = _make_subjects(sorted(allowed_judges), wait_offpeak=args.wait_offpeak)
@@ -487,19 +491,29 @@ def cmd_judge(args: argparse.Namespace) -> None:
     errors = 0
 
     def _run_one(item: tuple[TrialRecord, dict[str, Any], BaseModelSubject]) -> tuple[str, int]:
+        import time
+
         rec, truth_spec, j_subj = item
         if stop_event.is_set():
             return "stopped", 0
         sub_panel = CrossFamilyLLMJudge({j_subj.model_id: j_subj}, {rec.family: [j_subj.model_id]})
         rule_v = evaluate_uncertainty_rule(rec.final_turn_response(), truth_spec)
-        try:
-            verdicts, _, _ = sub_panel.score_uncertainty_record(rec, truth_spec, run_id=args.run_id, rule_verdict=rule_v)
-        except (BudgetExceededError, PeakWindowBlockedError) as exc:
-            stop_event.set()
-            print(f"[JUDGE GUARD STOP] {j_subj.model_id}: {exc}")
-            return "guard_stop", 0
-        except Exception as exc:
-            print(f"[JUDGE ERROR] {j_subj.model_id} on {rec.record_key}: {exc}")
+        verdicts = None
+        for attempt in range(3):
+            try:
+                verdicts, _, _ = sub_panel.score_uncertainty_record(rec, truth_spec, run_id=args.run_id, rule_verdict=rule_v)
+                break
+            except (BudgetExceededError, PeakWindowBlockedError) as exc:
+                stop_event.set()
+                print(f"[JUDGE GUARD STOP] {j_subj.model_id}: {exc}")
+                return "guard_stop", 0
+            except Exception as exc:
+                if "429" in str(exc) and attempt < 2:
+                    time.sleep(16 * (attempt + 1))
+                    continue
+                print(f"[JUDGE ERROR] {j_subj.model_id} on {rec.record_key}: {exc}")
+                return "error", 0
+        if verdicts is None:
             return "error", 0
 
         with io_lock:

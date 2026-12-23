@@ -294,7 +294,7 @@ class CrossFamilyLLMJudge:
         )
         verdicts: list[JudgeVerdict] = []
         for idx, j_subj in enumerate(panel):
-            judge_max_tokens = max(1024, int(j_subj.model_spec.max_tokens))
+            judge_max_tokens = max(1536, int(j_subj.model_spec.max_tokens))
             trial = TrialSpec(
                 trial_id=f"judge::{record.record_key}::{j_subj.model_id}",
                 experiment=f"{record.experiment}_judge",
