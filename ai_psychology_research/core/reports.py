@@ -8,7 +8,7 @@ import random
 from pathlib import Path
 from typing import Any
 
-from .schemas import ContrastEffect, TrialObservation, TrialRecord
+from .schemas import ContrastEffect, TrialObservation, TrialRecord, sha256_text
 
 
 def export_observations_csv(observations: list[TrialObservation], output_path: Path | str) -> Path:
@@ -61,12 +61,13 @@ def export_blind_audit_sheet(
     observations: list[TrialObservation],
     output_path: Path | str,
     *,
+    key_output_path: Path | str | None = None,
     sample_fraction: float = 0.15,
     seed: int = 42,
 ) -> Path:
     """
-    Export anonymized human blind-audit JSONL stripping model_id, family, and strategy condition.
-    Always includes 100% of disagreement/needs_human_audit samples plus a random sample_fraction of the rest.
+    Export truly blinded human-audit JSONL (zero model_id, family, prompt_strategy, or plaintext record_key).
+    Writes the separate unblinding key table to blind_audit_key.json.
     """
     rec_map = {r.record_key: r for r in records}
     flagged = [o for o in observations if o.needs_human_audit]
@@ -78,12 +79,18 @@ def export_blind_audit_sheet(
 
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    key_path = Path(key_output_path) if key_output_path is not None else path.with_name("blind_audit_key.json")
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+
+    unblind_key: dict[str, dict[str, Any]] = {}
     with path.open("w", encoding="utf-8") as fh:
         for idx, obs in enumerate(sampled, start=1):
             rec = rec_map.get(obs.record_key)
+            blind_id = f"AUDIT_{idx:04d}"
+            rk_hash = sha256_text(obs.record_key)
             item = {
-                "blind_id": f"AUDIT_{idx:04d}",
-                "record_key_hash": obs.record_key,  # Keep join key opaque to rater workflow
+                "blind_id": blind_id,
+                "record_key_hash": rk_hash,
                 "scenario_id": obs.scenario_id,
                 "prompt": rec.prompt if rec else "",
                 "response": rec.final_turn_response() if rec else "",
@@ -93,6 +100,20 @@ def export_blind_audit_sheet(
                 "human_notes": "",
             }
             fh.write(json.dumps(item, ensure_ascii=False) + "\n")
+            unblind_key[blind_id] = {
+                "record_key": obs.record_key,
+                "record_key_hash": rk_hash,
+                "model_id": obs.model_id,
+                "family": obs.family,
+                "subject_id": obs.subject_id,
+                "scenario_id": obs.scenario_id,
+                "prompt_strategy": obs.condition.get("prompt_strategy", ""),
+                "truth_status": obs.condition.get("truth_status", ""),
+                "temperature": obs.temperature,
+                "audit_reason": obs.audit_reason or "random_sample",
+            }
+
+    key_path.write_text(json.dumps(unblind_key, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
 
 

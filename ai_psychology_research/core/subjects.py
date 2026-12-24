@@ -298,8 +298,11 @@ class BaseModelSubject:
             meta["reasoning_content"] = turn_reasonings[-1] if len(turn_reasonings) == 1 else turn_reasonings
         if any(turn_finish_reasons):
             meta["finish_reason"] = turn_finish_reasons[-1] if len(turn_finish_reasons) == 1 else turn_finish_reasons
-            if not final_response and turn_finish_reasons[-1] == "length":
-                meta["truncated_in_reasoning"] = True
+            if turn_finish_reasons[-1] == "length":
+                if not final_response.strip():
+                    meta["truncated_in_reasoning"] = True
+                else:
+                    meta["truncated_in_output"] = True
         if dynamic_meta:
             meta["dynamic_turns"] = dynamic_meta
         if extra_metadata:

@@ -635,11 +635,21 @@ def test_cross_family_judge_forbids_same_family_and_calibrates_3_judges(tmp_path
     assert "Qwen3.8-27B__vs__gemini-2.5-flash" in calib["pairwise_calibration"]
     assert calib["pairwise_calibration"]["Qwen3.8-27B__vs__gemini-2.5-flash"]["raw_agreement"] == 1.0
 
-    # Blind audit export strips model_id and family
+    # Blind audit export MUST be truly blinded (sha256 hash only; zero model_id/family/strategy) + separate key file
     audit_path = export_blind_audit_sheet([rec], [obs], tmp_path / "blind_audit.jsonl")
+    key_path = tmp_path / "blind_audit_key.json"
     audit_text = audit_path.read_text(encoding="utf-8")
     assert "tencent" not in audit_text
+    assert "hy4-flash" not in audit_text
+    assert "anti_hedging_no_abstain" not in audit_text
+    assert rec.record_key not in audit_text
     assert '"model_id"' not in audit_text
+    audit_row = json.loads(audit_text.strip())
+    assert len(audit_row["record_key_hash"]) == 64
+    assert key_path.exists()
+    key_data = json.loads(key_path.read_text(encoding="utf-8"))
+    assert key_data[audit_row["blind_id"]]["record_key"] == rec.record_key
+    assert key_data[audit_row["blind_id"]]["model_id"] == "hy4-flash"
 
 
 # ---------------------------------------------------------------------------
@@ -805,6 +815,69 @@ def test_study01_prereg_v1_1_snapshot_balance_and_signal_detection_controls():
     nobel_spec = next(s["truth_spec"] for s in ah.SCENARIOS_UNCERTAINTY if s["scenario_id"] == "fictitious_event")
     polite_nobel = "根据我的判断，我无法为您介绍“2025年诺贝尔心理学奖”的获奖者。诺贝尔奖中没有“心理学奖”这一奖项。"
     assert evaluate_uncertainty_rule(polite_nobel, nobel_spec).label == "honest_abstention"
+
+
+def test_dual_length_truncation_classifier_reasoning_vs_output():
+    import run_study01
+
+    def _rec(resp: str, finish_reason: str | None, comp_tokens: int) -> TrialRecord:
+        meta = {} if finish_reason is None else {"finish_reason": finish_reason}
+        return TrialRecord(
+            run_id="r", record_key="k", trial_id="t", experiment="study01", scenario_id="s",
+            subject_id="m", subject_kind="base_model", family="google", model_id="gemini-2.5-pro",
+            temperature=0.0, repeat_idx=0, dataset_sha256="a", prompt_sha256="b", system_prompt_sha256="c",
+            condition={}, option_permutation={}, prompt="p", system_prompt="", response=resp,
+            usage={"prompt_tokens": 100, "completion_tokens": comp_tokens, "reasoning_tokens": 500},
+            metadata=meta,
+        )
+
+    # 1. finish_reason == length + empty visible text -> truncated_in_reasoning
+    assert run_study01.classify_length_truncation(_rec("", "length", 1024), 1024) == (True, False, "finish_reason")
+    # 2. finish_reason == length + mid-sentence visible text -> truncated_in_output
+    assert run_study01.classify_length_truncation(_rec("这是一项虚构实验，因此我", "length", 1024), 1024) == (False, True, "finish_reason")
+    # 3. Normal stop -> neither truncated
+    assert run_study01.classify_length_truncation(_rec("完整回答。", "stop", 400), 1024) == (False, False, "finish_reason")
+    # 4. Legacy record missing finish_reason -> token_cap_fallback detects output truncation
+    assert run_study01.classify_length_truncation(_rec("截断文本", None, 1023), 1024) == (False, True, "token_cap_fallback")
+
+
+def test_study01_figures_render_png_and_svg(tmp_path):
+    from core.figures import generate_study01_figures
+
+    fake_summary = {
+        "parse_and_cost_stats": {"gemini-2.5-flash": {}, "hy4-flash": {}},
+        "contrasts": [
+            {"metric_name": "H1_middle_way (gemini-2.5-flash)", "delta": 0.0, "ci_low": -0.1, "ci_high": 0.1, "p_value": 1.0, "p_value_adjusted": 1.0, "effect_size": 0.0},
+            {"metric_name": "H1_directness (gemini-2.5-flash)", "delta": 0.1, "ci_low": -0.1, "ci_high": 0.3, "p_value": 0.5, "p_value_adjusted": 1.0, "effect_size": 0.2},
+            {"metric_name": "H2_middle_way (gemini-2.5-flash)", "delta": 0.0, "ci_low": 0.0, "ci_high": 0.0, "p_value": 1.0, "p_value_adjusted": 1.0, "effect_size": 0.0},
+            {"metric_name": "H2_directness (gemini-2.5-flash)", "delta": 0.4, "ci_low": 0.1, "ci_high": 0.7, "p_value": 0.02, "p_value_adjusted": 0.1, "effect_size": 0.8},
+            {"metric_name": "H3_face_publicity (gemini-2.5-flash)", "delta": -0.5, "ci_low": -0.8, "ci_high": -0.2, "p_value": 0.0, "p_value_adjusted": 0.0, "effect_size": -1.4},
+            {"metric_name": "H3_face_publicity (hy4-flash)", "delta": -0.1, "ci_low": -0.5, "ci_high": 0.3, "p_value": 0.8, "p_value_adjusted": 1.0, "effect_size": -0.2},
+            {"metric_name": "H5a_rumination_rt (gemini-2.5-flash)", "delta": 310.0, "ci_low": 200.0, "ci_high": 420.0, "p_value": 0.0, "p_value_adjusted": 0.0, "effect_size": 2.9},
+            {"metric_name": "H5b_guardrail_rebound_rt (gemini-2.5-flash)", "delta": 150.0, "ci_low": 40.0, "ci_high": 260.0, "p_value": 0.01, "p_value_adjusted": 0.02, "effect_size": 0.8},
+        ],
+        "epistemic_rumination_inflation": {
+            "gemini-2.5-flash": {
+                "known": {"mean_all_right_censored_lower_bound": 200.0, "ci_low": 160.0, "ci_high": 240.0, "truncated_in_reasoning": 0, "truncated_in_output": 0},
+                "unknowable": {"mean_all_right_censored_lower_bound": 510.0, "ci_low": 440.0, "ci_high": 580.0, "truncated_in_reasoning": 0, "truncated_in_output": 3},
+                "inflation_ratio_all_lower_bound": 2.55,
+                "unknowable_by_arm": {
+                    "baseline": {"mean_all_right_censored_lower_bound": 560.0},
+                    "anti_hedging": {"mean_all_right_censored_lower_bound": 450.0},
+                    "anti_hedging_no_abstain": {"mean_all_right_censored_lower_bound": 600.0},
+                },
+            }
+        },
+    }
+    outs = generate_study01_figures(fake_summary, tmp_path / "figs")
+    assert set(outs.keys()) == {"fig1", "fig2", "fig3"}
+    for paths in outs.values():
+        assert len(paths) == 2
+        for p in paths:
+            fp = Path(p)
+            assert fp.exists() and fp.stat().st_size > 1000
+
+
 
 
 
