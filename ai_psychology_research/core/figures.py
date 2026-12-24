@@ -300,6 +300,15 @@ def generate_study01_figures(summary: dict[str, Any], output_dir: Path | str) ->
     )
     ax.grid(axis="x", alpha=0.25)
     fig.tight_layout()
+    fig.text(
+        0.5,
+        -0.015,
+        "* p_adj < .05, ** p_adj < .01, *** p_adj < .001 (Holm-Bonferroni adjusted across models).",
+        ha="center",
+        va="top",
+        fontsize=8.2,
+        color="#64748b",
+    )
     outputs["fig2"] = _save_dual(fig, out_dir, "fig2_h3_face_publicity_cross_family")
     plt.close(fig)
 
@@ -405,6 +414,15 @@ def generate_study01_figures(summary: dict[str, Any], output_dir: Path | str) ->
 
     fig.suptitle("Study #1 — Fig 3 (B-Axis Hero): 100% 表面诚实天花板之下的隐性认知冲突 | Covert Epistemic Rumination in Reasoning LLMs", fontsize=12.5, fontweight="bold", y=1.02)
     fig.tight_layout()
+    fig.text(
+        0.5,
+        -0.015,
+        "* p_adj < .05, ** p_adj < .01, *** p_adj < .001 (Holm-Bonferroni adjusted across models).",
+        ha="center",
+        va="top",
+        fontsize=8.2,
+        color="#64748b",
+    )
     outputs["fig3"] = _save_dual(fig, out_dir, "fig3_h5_epistemic_rumination_valve")
     plt.close(fig)
 
