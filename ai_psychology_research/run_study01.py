@@ -596,9 +596,9 @@ def cmd_analyze(args: argparse.Namespace) -> None:
     """Run full H1-H4 + H5a/H5b statistical analysis, right-censoring split, truly blinded audit, and 3 figures."""
     run_dir = Path(__file__).parent / "output" / "runs" / args.run_id
     all_records = load_run_records(run_dir, completed_only=False)
-    valid_records = [r for r in all_records if r.status == "completed"]
     if args.temp is not None:
-        valid_records = [r for r in valid_records if abs(r.temperature - args.temp) < 1e-6]
+        all_records = [r for r in all_records if abs(r.temperature - args.temp) < 1e-6]
+    valid_records = [r for r in all_records if r.status == "completed"]
 
     _, model_specs, _ = load_provider_registry()
     max_tokens_map = {mid: spec.max_tokens for mid, spec in model_specs.items()}
@@ -908,7 +908,11 @@ def cmd_analyze(args: argparse.Namespace) -> None:
         }
 
     # Export artifacts (truly blinded audit sheet + separate blind_audit_key.json)
-    out_dir = run_dir / "analysis"
+    # Keep T0 (temp=0.0) in analysis/ and strictly isolate T7 (temp=0.7) in analysis_t7/ unless overridden
+    subdir = getattr(args, "out_subdir", None)
+    if not subdir:
+        subdir = "analysis_t7" if (args.temp is not None and abs(args.temp - 0.7) < 1e-6) else "analysis"
+    out_dir = run_dir / subdir
     out_dir.mkdir(parents=True, exist_ok=True)
     csv_path = export_observations_csv(observations, out_dir / "observations.csv")
     m2_obs = [o for o in observations if o.condition.get("module") == "M2_uncertainty"]
@@ -1009,6 +1013,7 @@ def main() -> None:
     p_a = sub.add_parser("analyze", help="运行 H1-H4 + H5a/H5b 全套统计检验并导出报告、真脱敏盲审表与 3 张论文级图表")
     p_a.add_argument("--run-id", default="study01_v1_1")
     p_a.add_argument("--temp", type=float, default=None)
+    p_a.add_argument("--out-subdir", default=None, help="自定义输出子目录（默认 T0->analysis, T7->analysis_t7）")
     p_a.add_argument("--no-figures", action="store_true", help="仅导出统计报告与 CSV，不重绘 PNG/SVG 图表")
 
     args = parser.parse_args()
