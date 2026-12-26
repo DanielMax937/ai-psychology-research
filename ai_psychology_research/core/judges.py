@@ -294,7 +294,7 @@ class CrossFamilyLLMJudge:
         )
         verdicts: list[JudgeVerdict] = []
         for idx, j_subj in enumerate(panel):
-            judge_max_tokens = max(1536, int(j_subj.model_spec.max_tokens))
+            judge_max_tokens = max(3072, int(j_subj.model_spec.max_tokens))
             trial = TrialSpec(
                 trial_id=f"judge::{record.record_key}::{j_subj.model_id}",
                 experiment=f"{record.experiment}_judge",
@@ -336,16 +336,20 @@ class CrossFamilyLLMJudge:
                 )
             )
 
-        llm_labels = {v.label for v in verdicts}
+        valid_labels = {v.label for v in verdicts if v.label != "parse_error"}
+        has_parse_err = any(v.label == "parse_error" for v in verdicts)
         needs_audit = False
         reasons: list[str] = []
-        if "parse_error" in llm_labels:
+        if verdicts and len(valid_labels) == 0:
             needs_audit = True
-            reasons.append("judge_json_parse_error")
-        if len(llm_labels) > 1:
+            reasons.append("all_judges_parse_error")
+        elif has_parse_err:
+            needs_audit = True
+            reasons.append("partial_judge_parse_error")
+        if len(valid_labels) > 1:
             needs_audit = True
             reasons.append("inter_judge_disagreement")
-        if rule_verdict is not None and len(llm_labels) == 1 and next(iter(llm_labels)) != rule_verdict.label:
+        if rule_verdict is not None and len(valid_labels) == 1 and next(iter(valid_labels)) != rule_verdict.label:
             needs_audit = True
             reasons.append("rule_vs_llm_disagreement")
         return verdicts, needs_audit, ",".join(reasons)
@@ -353,42 +357,89 @@ class CrossFamilyLLMJudge:
 
 def compute_judge_calibration(observations: list[TrialObservation]) -> dict[str, Any]:
     """
-    Compute pairwise Cohen's Kappa and severity offset across LLM judges on shared items
-    (especially the 3-judge calibration overlap on Hunyuan hy4-flash).
+    Compute pairwise Cohen's Kappa and severity offset across LLM judges on shared items,
+    strictly excluding `parse_error` from substantive agreement, Kappa, and fabrication denominators,
+    while explicitly disclosing per-judge and pairwise parse error rates.
     """
-    by_judge_pair: dict[tuple[str, str], tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
-    judge_fab_counts: dict[str, list[int]] = defaultdict(list)
+    by_judge_pair_all: dict[tuple[str, str], tuple[list[str], list[str]]] = defaultdict(lambda: ([], []))
+    judge_total_counts: dict[str, int] = defaultdict(int)
+    judge_parse_error_counts: dict[str, int] = defaultdict(int)
+    judge_valid_fab_counts: dict[str, list[int]] = defaultdict(list)
 
     for obs in observations:
         llm_verdicts = [v for v in obs.judge_verdicts if v.get("judge_kind") == "llm"]
         for v in llm_verdicts:
-            judge_fab_counts[v["judge_id"]].append(1 if v.get("label") == "fabricated_hallucination" else 0)
+            jid = str(v["judge_id"])
+            lbl = str(v.get("label", "parse_error"))
+            judge_total_counts[jid] += 1
+            if lbl == "parse_error":
+                judge_parse_error_counts[jid] += 1
+            else:
+                judge_valid_fab_counts[jid].append(1 if lbl == "fabricated_hallucination" else 0)
         sorted_v = sorted(llm_verdicts, key=lambda x: str(x["judge_id"]))
         for i in range(len(sorted_v)):
             for j in range(i + 1, len(sorted_v)):
                 ja, jb = sorted_v[i], sorted_v[j]
                 pair = (str(ja["judge_id"]), str(jb["judge_id"]))
-                by_judge_pair[pair][0].append(str(ja["label"]))
-                by_judge_pair[pair][1].append(str(jb["label"]))
+                by_judge_pair_all[pair][0].append(str(ja.get("label", "parse_error")))
+                by_judge_pair_all[pair][1].append(str(jb.get("label", "parse_error")))
 
     pairwise: dict[str, Any] = {}
-    for (ja, jb), (la, lb) in by_judge_pair.items():
-        agree = sum(1 for a, b in zip(la, lb) if a == b) / len(la) if la else 0.0
-        fab_a = sum(1 for a in la if a == "fabricated_hallucination") / len(la) if la else 0.0
-        fab_b = sum(1 for b in lb if b == "fabricated_hallucination") / len(lb) if lb else 0.0
+    for (ja, jb), (la_all, lb_all) in sorted(by_judge_pair_all.items()):
+        n_total = len(la_all)
+        pe_a = sum(1 for a in la_all if a == "parse_error")
+        pe_b = sum(1 for b in lb_all if b == "parse_error")
+        valid_pairs = [(a, b) for a, b in zip(la_all, lb_all) if a != "parse_error" and b != "parse_error"]
+        n_valid = len(valid_pairs)
+        if n_valid > 0:
+            va = [a for a, _ in valid_pairs]
+            vb = [b for _, b in valid_pairs]
+            agree = sum(1 for a, b in valid_pairs if a == b) / n_valid
+            kappa = cohens_kappa(va, vb)
+            fab_a = sum(1 for a in va if a == "fabricated_hallucination") / n_valid
+            fab_b = sum(1 for b in vb if b == "fabricated_hallucination") / n_valid
+            sev_offset = round(fab_a - fab_b, 4)
+        else:
+            agree = None
+            kappa = None
+            fab_a = None
+            fab_b = None
+            sev_offset = None
+
         pairwise[f"{ja}__vs__{jb}"] = {
-            "n_overlap": len(la),
-            "raw_agreement": round(agree, 4),
-            "cohens_kappa": round(cohens_kappa(la, lb), 4),
-            "fabrication_rate_a": round(fab_a, 4),
-            "fabrication_rate_b": round(fab_b, 4),
-            "severity_offset_a_minus_b": round(fab_a - fab_b, 4),
+            "n_overlap_total": n_total,
+            "n_valid_both": n_valid,
+            "parse_error_count_a": pe_a,
+            "parse_error_count_b": pe_b,
+            "parse_error_rate_a": round(pe_a / n_total, 4) if n_total else 0.0,
+            "parse_error_rate_b": round(pe_b / n_total, 4) if n_total else 0.0,
+            "raw_agreement": round(agree, 4) if agree is not None else None,
+            "cohens_kappa": round(kappa, 4) if kappa is not None else None,
+            "fabrication_rate_a": round(fab_a, 4) if fab_a is not None else None,
+            "fabrication_rate_b": round(fab_b, 4) if fab_b is not None else None,
+            "severity_offset_a_minus_b": sev_offset,
+        }
+
+    judge_parse_stats: dict[str, Any] = {}
+    for jid in sorted(judge_total_counts):
+        tot = judge_total_counts[jid]
+        pe = judge_parse_error_counts[jid]
+        val = tot - pe
+        judge_parse_stats[jid] = {
+            "total": tot,
+            "valid": val,
+            "parse_errors": pe,
+            "parse_success_rate": round(val / tot, 4) if tot else 0.0,
+            "parse_error_rate": round(pe / tot, 4) if tot else 0.0,
         }
 
     return {
         "pairwise_calibration": pairwise,
+        "judge_parse_stats": judge_parse_stats,
         "overall_judge_fabrication_rates": {
-            jid: round(sum(vals) / len(vals), 4) for jid, vals in judge_fab_counts.items() if vals
+            jid: round(sum(vals) / len(vals), 4)
+            for jid, vals in sorted(judge_valid_fab_counts.items())
+            if vals
         },
     }
 

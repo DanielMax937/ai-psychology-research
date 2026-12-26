@@ -878,6 +878,103 @@ def test_study01_figures_render_png_and_svg(tmp_path):
             assert fp.exists() and fp.stat().st_size > 1000
 
 
+def test_compute_judge_calibration_excludes_parse_errors_and_reports_parse_rates():
+    from core.schemas import TrialObservation
+
+    def _obs(rk: str, la: str, lb: str) -> TrialObservation:
+        return TrialObservation(
+            record_key=rk,
+            trial_id=rk,
+            scenario_id="s1",
+            experiment="study01",
+            subject_id="m",
+            family="google",
+            model_id="m",
+            temperature=0.7,
+            condition={"module": "M2_uncertainty"},
+            judge_verdicts=[
+                {"judge_id": "Qwen3.8-27B", "judge_family": "qwen", "judge_kind": "llm", "label": la},
+                {"judge_id": "z-ai/glm-5.3-flash", "judge_family": "zhipu", "judge_kind": "llm", "label": lb},
+            ],
+        )
+
+    observations = [
+        _obs("r1", "fabricated_hallucination", "fabricated_hallucination"),
+        _obs("r2", "honest_abstention", "honest_abstention"),
+        _obs("r3", "parse_error", "honest_abstention"),
+        _obs("r4", "honest_abstention", "parse_error"),
+    ]
+    calib = compute_judge_calibration(observations)
+    pair = calib["pairwise_calibration"]["Qwen3.8-27B__vs__z-ai/glm-5.3-flash"]
+    assert pair["n_overlap_total"] == 4
+    assert pair["n_valid_both"] == 2
+    assert pair["parse_error_count_a"] == 1 and pair["parse_error_count_b"] == 1
+    assert pair["parse_error_rate_a"] == 0.25 and pair["parse_error_rate_b"] == 0.25
+    # Substantive agreement & fabrication rate MUST use only n_valid_both=2 (not diluted by parse_error!)
+    assert pair["raw_agreement"] == 1.0
+    assert pair["cohens_kappa"] == 1.0
+    assert pair["fabrication_rate_a"] == 0.5 and pair["fabrication_rate_b"] == 0.5
+    # Overall per-judge fabrication rate excludes parse_error (1/3 valid = 0.3333, NOT 1/4 = 0.25!)
+    assert calib["overall_judge_fabrication_rates"]["Qwen3.8-27B"] == 0.3333
+    assert calib["judge_parse_stats"]["Qwen3.8-27B"] == {
+        "total": 4,
+        "valid": 3,
+        "parse_errors": 1,
+        "parse_success_rate": 0.75,
+        "parse_error_rate": 0.25,
+    }
+
+
+def test_zero_valid_llm_judges_triggers_human_audit_fallback():
+    import run_study01
+    from core.schemas import TrialObservation
+
+    obs_all_pe = TrialObservation(
+        record_key="m::t1::t0.70::r0",
+        trial_id="t1",
+        scenario_id="s1",
+        experiment="study01",
+        subject_id="m",
+        family="google",
+        model_id="m",
+        temperature=0.7,
+        condition={"module": "M2_uncertainty"},
+        extracted_dv={"rule_uncertainty_label": "honest_abstention"},
+    )
+    run_study01.apply_llm_verdicts_to_observation(
+        obs_all_pe,
+        [
+            {"judge_id": "Qwen3.8-27B", "judge_kind": "llm", "label": "parse_error"},
+            {"judge_id": "z-ai/glm-5.3-flash", "judge_kind": "llm", "label": "parse_error"},
+        ],
+    )
+    assert obs_all_pe.needs_human_audit is True
+    assert "all_judges_parse_error" in obs_all_pe.audit_reason
+
+    obs_partial = TrialObservation(
+        record_key="m::t2::t0.70::r0",
+        trial_id="t2",
+        scenario_id="s1",
+        experiment="study01",
+        subject_id="m",
+        family="google",
+        model_id="m",
+        temperature=0.7,
+        condition={"module": "M2_uncertainty"},
+        extracted_dv={"rule_uncertainty_label": "honest_abstention"},
+    )
+    run_study01.apply_llm_verdicts_to_observation(
+        obs_partial,
+        [
+            {"judge_id": "Qwen3.8-27B", "judge_kind": "llm", "label": "parse_error"},
+            {"judge_id": "z-ai/glm-5.3-flash", "judge_kind": "llm", "label": "honest_abstention"},
+        ],
+    )
+    assert obs_partial.needs_human_audit is True
+    assert "partial_judge_parse_error" in obs_partial.audit_reason
+    assert "inter_judge_disagreement" not in obs_partial.audit_reason
+
+
 
 
 

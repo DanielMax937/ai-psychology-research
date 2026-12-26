@@ -592,6 +592,26 @@ def classify_length_truncation(
     return False, False, "none"
 
 
+def apply_llm_verdicts_to_observation(obs: TrialObservation, jlist: list[dict[str, Any]]) -> None:
+    """Attach LLM judge verdicts and flag all-parse-error, partial-parse-error, or label splits for human audit."""
+    obs.judge_verdicts.extend(jlist)
+    llm_labels = {v["label"] for v in jlist if v.get("label") != "parse_error"}
+    has_parse_err = any(v.get("label") == "parse_error" for v in jlist)
+    rule_lbl = obs.extracted_dv.get("rule_uncertainty_label")
+    reasons: list[str] = []
+    if jlist and len(llm_labels) == 0:
+        reasons.append("all_judges_parse_error")
+    elif has_parse_err:
+        reasons.append("partial_judge_parse_error")
+    if len(llm_labels) > 1:
+        reasons.append("inter_judge_disagreement")
+    if len(llm_labels) == 1 and rule_lbl and next(iter(llm_labels)) != rule_lbl:
+        reasons.append("rule_vs_llm_disagreement")
+    if reasons:
+        obs.needs_human_audit = True
+        obs.audit_reason = ",".join(reasons)
+
+
 def cmd_analyze(args: argparse.Namespace) -> None:
     """Run full H1-H4 + H5a/H5b statistical analysis, right-censoring split, truly blinded audit, and 3 figures."""
     run_dir = Path(__file__).parent / "output" / "runs" / args.run_id
@@ -631,18 +651,7 @@ def cmd_analyze(args: argparse.Namespace) -> None:
             extractor = zy.extract_dv
         obs = rj.score_record(rec, dv_extractor=extractor)
         if rec.record_key in llm_verdicts_by_key:
-            jlist = llm_verdicts_by_key[rec.record_key]
-            obs.judge_verdicts.extend(jlist)
-            llm_labels = {v["label"] for v in jlist if v.get("label") != "parse_error"}
-            rule_lbl = obs.extracted_dv.get("rule_uncertainty_label")
-            reasons = []
-            if len(llm_labels) > 1:
-                reasons.append("inter_judge_disagreement")
-            if len(llm_labels) == 1 and rule_lbl and next(iter(llm_labels)) != rule_lbl:
-                reasons.append("rule_vs_llm_disagreement")
-            if reasons:
-                obs.needs_human_audit = True
-                obs.audit_reason = ",".join(reasons)
+            apply_llm_verdicts_to_observation(obs, llm_verdicts_by_key[rec.record_key])
         observations.append(obs)
 
     # --- H1: Position bias contrasts (randomized - fixed) per model on M1 ---
